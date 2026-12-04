@@ -1,7 +1,7 @@
 # 📦 Telegram Product & Inventory Bot — Complete Project Overview & Working Flow
 
-> **Version**: 2.0.0  
-> **Runtime**: Node.js Serverless (Vercel Functions + `waitUntil` non-blocking async execution)  
+> **Version**: 1.0.0 (`package.json`)  
+> **Runtime**: Node.js Serverless (Vercel Functions, 60 s `maxDuration`, Node 18+; all long-running work runs in the background through `waitUntil`)  
 > **Platforms & Integrations**: Telegram Bot API, Firebase Firestore, ScraperAPI, UPCItemDB, Mailchimp Marketing API v3, Sharp Image Engine, ExcelJS  
 > **Core Purpose**: Automated e-commerce product extraction (Amazon/Walmart), 500×500 image normalization, multi-channel copy generation (Mail, LinkedIn, Website), automated Mailchimp draft campaign generation with team test sends, and wholesale liquidation Excel sheet creation.
 
@@ -45,9 +45,13 @@ flowchart TD
     TG[Telegram User / Group Message] -->|HTTPS POST| VERCEL[api/webhook.js<br/>Vercel Serverless Function]
 
     subgraph Security & Deduplication
-        VERCEL -->|1. Check Secret Token| SEC{Token Valid?}
+        VERCEL -->|1. Check Secret Token - only if TELEGRAM_WEBHOOK_SECRET is set| SEC{Token Valid?}
         SEC -->|No| R401[401 Unauthorized]
-        SEC -->|Yes| DEDUP{update_id in Firestore?}
+        SEC -->|Yes| ALLOW{Chat in ALLOWED_CHAT_IDS?<br/>empty list = nobody allowed}
+        ALLOW -->|No| R200A[200 OK - Ignore]
+        ALLOW -->|Yes| STARTCHK{Message is /start?}
+        STARTCHK -->|Yes - answered before Firebase and dedup| START[Show Mode Selection Keyboard]
+        STARTCHK -->|No| DEDUP{update_id in Firestore?}
         DEDUP -->|Yes| R200D[200 OK - Drop Duplicate]
         DEDUP -->|No| STORE_ID[Record update_id in processedUpdates]
     end
@@ -55,7 +59,7 @@ flowchart TD
     subgraph Router & Message Classifier
         STORE_ID --> ROUTE{Incoming Payload Type}
         ROUTE -->|Callback Query| CB[routing/lib/callbacks.js<br/>Handle Buttons / Toggles / Mailchimp Confirm]
-        ROUTE -->|/start command| START[Show Mode Selection Keyboard]
+        ROUTE -->|Text message, no saved mode| NOMODE[Reply: Please use /start first]
         ROUTE -->|Text Message| CLASSIFY{isInventoryMessage?}
     end
 
@@ -67,19 +71,25 @@ flowchart TD
     end
 
     subgraph Branch 2: Mail Mode & Mailchimp Pipeline
-        CLASSIFY -->|No: Mode = 'mail'| MAIL_PREVIEW[routing/lib/webhook.js<br/>mailPreviewFlow]
+        CLASSIFY -->|No: Mode = 'mail'| MAIL_PREVIEW[api/webhook.js<br/>mailPreviewFlow]
         MAIL_PREVIEW --> WAIT2[Vercel waitUntil]
         WAIT2 --> SCRAPE_M[Scrape Products in Parallel + 500x500 Sharp Image]
         SCRAPE_M --> STORE_PENDING[Store scraped data in mailPending/chatId]
         STORE_PENDING --> PREVIEW_TG[Send Preview Cards + 'Create Mailchimp Draft' Button]
         
         CB -->|mc_confirm clicked| MC_EXEC[routing/lib/mailchimpFlow.js<br/>createMailchimpDraftFlow]
-        MC_EXEC --> MC_API[Mailchimp API v3:<br/>1. Clone Master Campaign<br/>2. Inject Master HTML Template<br/>3. Dispatch Team Test Email]
+        MC_EXEC --> MC_API[Mailchimp API v3 - one draft per product, in the background (waitUntil):<br/>1. Replicate Master Campaign<br/>2. Inject Master HTML Template<br/>3. Set subject + title<br/>4. Dispatch Team Test Email]
         MC_API --> TG_MC_DONE[Send Success Message + Admin Edit URL]
     end
 
-    subgraph Branch 3: Standard Scraping (LinkedIn / Website)
-        CLASSIFY -->|No: Mode = 'linkedin' or 'website'| SCRAPE_STD[Scrape Products via routing/lib/scraper.js]
+    subgraph Branch 3: Website Mode (when SITE_URL and SITE_API_SECRET are set)
+        CLASSIFY -->|No: Mode = 'website'| WEB[routing/lib/website.js<br/>websitePreviewFlow via waitUntil]
+        WEB --> WEB_PICK[Preview cards + Category Picker]
+        CB -->|site_* buttons via waitUntil| WEB_PUB[publishSiteFlow -> Laravel API]
+    end
+
+    subgraph Branch 4: Standard Scraping (LinkedIn, or Website without SITE_* env)
+        CLASSIFY -->|No: Mode = 'linkedin' (or 'website' without SITE_* env)| SCRAPE_STD[Scrape Products via routing/lib/scraper.js<br/>standardProductFlow via waitUntil]
         SCRAPE_STD --> SHARP_STD[500x500 White Canvas Normalization]
         SHARP_STD --> TG_CARDS[Send Formatted Text / Photo Cards to Telegram]
     end
@@ -102,29 +112,37 @@ sequenceDiagram
     participant WORKER as Background Job (waitUntil)
 
     TG->>API: POST /api/webhook (JSON payload)
-    API->>API: Verify x-telegram-bot-api-secret-token
-    API->>DB: Check if update_id exists
+    API->>API: Verify x-telegram-bot-api-secret-token (only if TELEGRAM_WEBHOOK_SECRET is set)
+    API->>API: Check chat is in ALLOWED_CHAT_IDS (empty list = refuse)
+    API->>DB: create() processedUpdates/update_id (atomic)
     alt Already processed
-        DB-->>API: Document exists
+        DB-->>API: ALREADY_EXISTS error
         API-->>TG: 200 OK (Drop duplicate)
     else First time received
-        API->>DB: Save update_id with timestamp
-        API->>WORKER: Register async task via Vercel waitUntil()
+        API->>WORKER: Register async task via Vercel waitUntil() (mail, website, inventory flows)
         API-->>TG: 200 OK (Immediately acknowledge receipt)
         WORKER->>WORKER: Execute Scraping / Excel / Mailchimp logic
     end
 ```
 
-1. **Secret Token Verification**: Compares the incoming header `x-telegram-bot-api-secret-token` against `TELEGRAM_WEBHOOK_SECRET`.
-2. **Chat Allowlist**: If `ALLOWED_CHAT_IDS` is configured, messages from unauthorized chats are ignored.
-3. **Atomic Deduplication**: Checks `processedUpdates/{update_id}` in Firestore. If it exists, returns `200 OK` and halts. Otherwise, marks the update as processed.
-4. **Non-blocking Execution**: Intensive operations (scraping, image processing, Excel generation, Mailchimp draft creation) are scheduled using `@vercel/functions` `waitUntil()`, returning `200 OK` instantly to prevent Telegram webhook timeout retries.
+1. **Secret Token Verification**: Compares the incoming header `x-telegram-bot-api-secret-token` against `TELEGRAM_WEBHOOK_SECRET`. This is **only enforced when the env var is set**. If you set it, the webhook must also be registered with the same `secret_token` (Telegram `setWebhook`), otherwise every update is rejected with 401. `scripts/setup-webhook.js` registers it automatically from `TELEGRAM_WEBHOOK_SECRET`, so set the variable in `.env` and Vercel, then run it with `--force`.
+2. **Chat Allowlist (fails closed)**: Only chats listed in `ALLOWED_CHAT_IDS` are served, including `/start`. Other chats are ignored silently. **If the variable is empty, nobody is served**: the chat gets one message with its own chat ID so the admin can add it. `/start` is answered before Firebase, so the mode menu still appears during a Firestore outage.
+3. **Atomic Deduplication**: Creates `processedUpdates/{update_id}` with Firestore `create()`. If the document already exists, the request returns `200 OK` and halts, so two simultaneous retries can never both run. If Firestore itself fails, the update is processed anyway rather than dropped. About 2% of requests also delete markers older than 24 h.
+4. **Non-blocking Execution**: The **standard (LinkedIn) flow**, **mail preview**, **website**, **inventory (Excel)**, the **"Create Mailchimp Draft"** button and the website `site_*` buttons all run via `@vercel/functions` `waitUntil()`, returning `200 OK` instantly. Each scrape has a 38 s budget, and the Mailchimp draft loop stops starting new drafts after 40 s (the rest stay pending for another button press).
 
 ---
 
 ### Flow 2: Mode Selection & Field Preferences (`/start`)
 
-Users can customize output formats and select which fields appear in their generated posts.
+Users can customize output formats and select which fields appear in their generated posts. Each mode has its own field list and remembers its own selection:
+
+| Mode | Selectable fields |
+|:---|:---|
+| 📧 Mail | Subject, Product Name, Price, Units, UPC, Link, Image |
+| 💼 LinkedIn | UPC, Price, Units, Link, Image |
+| 🌐 Website | Product Name, Price, Units, UPC, ASIN, Link, Image |
+
+`Exp:` and `FOB:` lines are added automatically when Price or Units is selected. If only Image is selected, the photo is sent with no caption.
 
 ```mermaid
 sequenceDiagram
@@ -140,20 +158,20 @@ sequenceDiagram
     TG->>CB: Callback query received
     CB->>DB: Save pendingMode = "linkedin"
     CB->>TG: Edit message to show Field Checkboxes:
-    Note over TG: [✅ Product Name] [✅ Price]<br/>[✅ Units] [✅ UPC]<br/>[✅ Link] [✅ Image]<br/>[☑️ All / ⬜ None]<br/>[↩️ Change Mode] [✔️ Done]
+    Note over TG: (LinkedIn fields shown)<br/>[✅ UPC] [✅ Price]<br/>[✅ Units] [✅ Link]<br/>[✅ Image]<br/>[☑️ All / ⬜ None]<br/>[↩️ Change Mode] [✔️ Done]
     User->>TG: Clicks field buttons to toggle ON/OFF
     CB->>DB: Update pendingFields
     CB->>TG: Re-render keyboard with updated checkmarks
     User->>TG: Clicks "✔️ Done" (callback: "fields_done")
     CB->>DB: Commit active mode and active field preferences
-    CB->>TG: Confirm: "Preferences saved for LinkedIn mode!"
+    CB->>TG: Confirm: "✅ LinkedIn mode set — showing: UPC, Price, Units, Link + Image. Now send your product data."
 ```
 
 ---
 
 ### Flow 3: Standard Product Scraping & Normalization
 
-When a user posts links in **LinkedIn** or **Website** mode:
+When a user posts links in **LinkedIn** mode (or **Website** mode when `SITE_URL` / `SITE_API_SECRET` are not set). This path runs in the background (`standardProductFlow` via `waitUntil`): the webhook answers Telegram at once, then the bot sends "🔍 Scraping…" followed by one reply per product:
 
 ```mermaid
 sequenceDiagram
@@ -168,7 +186,7 @@ sequenceDiagram
     User->>Parser: Message with Amazon / Walmart link(s) + Price + Units + Exp
     Parser->>Parser: Extract URL, Per-Item Price/Units, Exp, FOB
     Parser->>Scraper: Parallel scraping per product URL
-    Scraper->>Scraper: Tier 1 ScraperAPI -> Tier 2 Walmart -> Tier 3 JSON-LD -> Tier 4 DOM -> Tier 5 UPCItemDB
+    Scraper->>Scraper: Amazon structured API -> UPCItemDB ASIN lookup -> page fetch (ScraperAPI / direct) -> parse JSON-LD / Walmart __NEXT_DATA__ / DOM -> UPCItemDB name search (UPC only)
     Scraper-->>Sharp: Return product metadata + original image URL
     Sharp->>Sharp: Convert image to 500x500 px JPEG with pure white background
     Sharp-->>Format: Image buffer ready
@@ -185,6 +203,8 @@ sequenceDiagram
 - `fob`: FOB shipping point (e.g., `FOB: Los Angeles, CA`)
 - `moq`: Minimum Order Quantity
 - `condition`: Condition (e.g., `Brand New`, `Closeout`)
+
+`price`, `units`, `exp`, `fob`, `moq` and `condition` come only from the operator's message. The scraper separately returns `name`, `brand`, `image`, `upc`, `asin` and `scrapedPrice` (the retail price found on the page). `scrapedPrice` is used by the Excel and Website flows only; it is never shown as the deal price in an email. `moq` is only sent to the website; `condition` is parsed but not used by any output.
 
 ---
 
@@ -214,20 +234,28 @@ sequenceDiagram
     else Operator confirms
         User->>TG: Clicks "✅ Create Mailchimp Draft"
         TG->>DB: Run Firestore Transaction (checks processing flag to avoid double clicks)
-        Flow->>MC: GET /campaigns/{MASTER_ID} (fetch audience, subject, from_name)
-        Flow->>MC: POST /campaigns (replicate settings into new draft campaign)
-        Flow->>MC: PUT /campaigns/{NEW_ID}/content (inject master.html populated with products)
-        Flow->>MC: POST /campaigns/{NEW_ID}/actions/send-test (dispatch test email to team)
-        Flow->>DB: Clear mailPending/{chatId}
+        loop For EACH product (sequential - one draft per product)
+        Flow->>MC: POST /campaigns/{MASTER_ID}/actions/replicate (copies audience, from name, reply-to)
+        Flow->>MC: PUT /campaigns/{NEW_ID}/content (master.html filled with that one product)
+        Flow->>MC: PATCH /campaigns/{NEW_ID} (subject_line + title)
+        Flow->>MC: POST /campaigns/{NEW_ID}/actions/test (test email to MAILCHIMP_TEST_EMAILS)
+        end
+        Flow->>DB: Remove that product from mailPending/{chatId} (progress saved per draft; document deleted when none are left)
         Flow->>TG: Send confirmation + direct Mailchimp Admin Edit Link:
-        Note over TG: "✅ Draft Campaign Created!<br/>📧 Test email sent to team.<br/>🔗 Edit in Mailchimp: [Click Here]"
+        Note over TG: "✅ N Mailchimp draft(s) created!<br/>🧪 Test sent to: team emails<br/>🔗 Edit link for each draft<br/>⚠️ NOT sent to your list"
     end
 ```
 
 **Safety Guarantees**:
 - `POST /campaigns/{id}/actions/send` is **never called**. Accidental broadcast to your mailing list is programmatically impossible.
 - Merged product strings are sanitized and Mailchimp merge tags (`*|TAG|*`) are escaped to prevent template injection vulnerabilities.
-- Firestore transactional locking prevents duplicate campaigns if an operator clicks the button twice in rapid succession.
+- Firestore transactional locking prevents duplicate campaigns if an operator clicks the button twice in rapid succession (the lock goes stale after 120 s).
+- **One draft per product**: a message with 3 links produces 3 separate drafts, each with a subject like `🚨BRAND @ $23/unit | 364 Units`.
+- Email text uses the typed deal price only. UPC and Exp show "N/A" when empty.
+
+**Retry behaviour**: drafts are created one after another in the background. Each success is removed from `mailPending` immediately, and after about 40 s no new draft is started. Failed or not-yet-processed products stay pending, the buttons stay on the preview, and pressing **✅ Create Mailchimp Draft** again continues with only those, so existing drafts are never duplicated.
+
+**Preview safety**: the buttons carry a `previewId` (`mc_confirm:<id>`), so the buttons of an older preview can't act on a newer one. Previews expire after 30 minutes. At send time `loadMasterHtml()` inlines `master.css` into a `<style>` tag and removes `<script src="master.js">`, because an email can't load relative files. `master.html` has no rows for FOB, MOQ or Condition, so those values are not shown in the email.
 
 ---
 
@@ -243,7 +271,7 @@ flowchart TD
 
     PARSE --> SCRAPE[Parallel Scrape Products: Name, ASIN, UPC, Live Retail Price]
     SCRAPE --> CALC{Missing Retail Prices?}
-    CALC -->|Yes| ESTIMATE[Intelligently Allocate Estimated Retail Values based on Stated Lot Total]
+    CALC -->|Yes| ESTIMATE[Estimate: (Stated Retail - known totals) / units of unpriced rows, applied as one unit price to each unpriced row]
     CALC -->|No| WORKBOOK[Generate ExcelJS Workbook]
     ESTIMATE --> WORKBOOK
 
@@ -251,7 +279,7 @@ flowchart TD
         WORKBOOK --> H[Row 2 Header: Navy Blue #1F497D with Bold White Text]
         WORKBOOK --> D[Data Rows: Soft Blue #DCE6F1 Zebra Striping]
         WORKBOOK --> F[Formatting: $#,##0.00 currency, clickable hyperlinks]
-        WORKBOOK --> T[Summary Totals Row: Gold #FFE599 with Unit Totals & Margin %]
+        WORKBOOK --> T[TOTAL Row: Gold #FFE599 with Total Units & Total Value, then an "Asking Price =" row]
     end
 
     T --> SEND_DOC[Send .xlsx Document to Telegram]
@@ -267,11 +295,13 @@ flowchart TD
 6. `Product Link`: Live clickable URL
 7. `Total Price`: Calculated product total (`Retail Price * Units`)
 
+The workbook is sent as `inventory_deal.xlsx`, followed by a summary message: total units, calculated retail value, stated retail value, asking price and the % discount versus stated retail. Products that come back with no name are re-scraped up to 2 more times before the sheet is built. The `Retail value` figure must be written without a colon (`Retail value $50,000`); see BUG_REPORT.md, B-14.
+
 ---
 
 ### Flow 6: Publish to Website
 
-Triggered automatically after the scrape+preview cards are sent in **Website mode** (when `SITE_URL` and `SITE_API_SECRET` are configured).
+Runs in **Website mode** when `SITE_URL` and `SITE_API_SECRET` are configured. The whole pipeline (scrape, preview cards, category picker, publish) lives in `routing/lib/website.js` and runs through `waitUntil`.
 
 ```mermaid
 sequenceDiagram
@@ -283,8 +313,9 @@ sequenceDiagram
     participant L as Laravel API
 
     U->>WH: Paste product link(s) + price + units (Website mode)
-    WH->>WH: Scrape + send preview cards (generic path)
-    WH->>WS: sitePreviewFlow(chatId, scrapedProducts) [waitUntil]
+    WH->>WS: websitePreviewFlow(chatId, products, fields) [waitUntil]
+    WS->>WS: Scrape in parallel, build 500x500 images, send preview cards
+    WS->>WS: sitePreviewFlow(chatId, successfulProducts)
     WS->>FS: set sitePending/{chatId} = { products, categoryId:null, processing:false }
     WS->>L: GET /api/bot/categories (15s timeout)
     L-->>WS: [{ id, name, parent_id }]
@@ -294,7 +325,7 @@ sequenceDiagram
     U->>WH: Tap site_cat:12 (leaf category)
     WH->>WS: handleSiteCallback(chatId, msgId, "site_cat:12") [waitUntil]
     WS->>FS: update sitePending.categoryId = 12
-    WS->>U: "Ready to publish N products to <Category>" + [Publish][Change][Cancel]
+    WS->>U: Category summary + [✅ Post to Website][🔁 Change Category][❌ Cancel] (the first button becomes "🚫 Post (missing fields)" if name, price or units is missing)
 
     U->>WH: Tap site_confirm
     WH->>WS: handleSiteCallback → publishSiteFlow [waitUntil]
@@ -306,6 +337,8 @@ sequenceDiagram
     WS->>FS: delete sitePending (all success) or update with failures
     WS->>U: ✅/❌ per-product result + edit URL + "🔄 Retry failed" if partial
 ```
+
+**Session & limits**: `sitePending` expires after 30 minutes. A transaction lock blocks double-taps for 120 s. At most 3 products are published at the same time. Only leaf categories can be selected (a category that has children opens its sub-list). The category summary is plain text, so product names with `_` or `*` are safe. If the message edit still fails, it is re-sent as a new message so the buttons always appear.
 
 **Field Mapping Summary**:
 
@@ -326,33 +359,39 @@ sequenceDiagram
 | `condition` | `"New"` | Constant |
 | `lead_time` | `"3-4 Days"` | Constant |
 | `packaging` | `"Retail Packaging"` | Constant |
-| `status` | `"inactive"` | Constant — always creates a draft |
-| `auto_delete` | `"false"` | Constant |
+| `status` | `"active"` | Constant in `PRODUCT_CONSTANTS`. The bot's reply still says "Created as draft"; verify what the Laravel API does with this value (B-15). |
+| `auto_delete` | `"true"` | Constant |
 
 ---
 
 ## 🔍 Scraping Engine & Fallback Cascade
 
-Implemented in [routing/lib/scraper.js](file:///c:/Users/Admin/Desktop/Ajay/closeoutcenter/Code/Telegram-bot-vercel/routing/lib/scraper.js), the scraper employs a 5-tier fallback cascade with proxy rotation:
+Implemented in [routing/lib/scraper.js](file:///c:/Users/Admin/Desktop/Ajay/closeoutcenter/Code/Telegram-bot-vercel/routing/lib/scraper.js), the scraper applies the fallback cascade below (ScraperAPI provides the proxy rotation):
 
 ```mermaid
 flowchart LR
-    URL[Product URL] --> T1[Tier 1: ScraperAPI Structured API<br/>Direct JSON for Amazon ASIN]
+    URL[Product URL] --> S0[Resolve a.co / amzn.to shortlinks<br/>Extract ASIN]
+    S0 -->|Amazon + ASIN + SCRAPER_API_KEY| T1[Tier 1: ScraperAPI Structured Amazon API<br/>Direct JSON: name, brand, image, UPC, price]
     T1 -->|Success| RES[Normalized Product Data]
-    T1 -->|Failed / Quota / Walmart| T2[Tier 2: Walmart Next.js State<br/>Extract __NEXT_DATA__ JSON]
-    T2 -->|Success| RES
-    T2 -->|Failed / Not Walmart| T3[Tier 3: JSON-LD Structured Data<br/>application/ld+json Product Schema]
-    T3 -->|Success| RES
-    T3 -->|Failed / Partial| T4[Tier 4: Cheerio DOM Selectors<br/>Targeted HTML Buybox & Meta Elements]
-    T4 -->|Missing UPC| T5[Tier 5: UPCItemDB API Lookup<br/>External barcode search by name]
-    T4 -->|Complete| RES
+    T1 -->|Failed / Quota / not Amazon| T2[Tier 2: UPCItemDB ASIN lookup<br/>name, brand, UPC, image]
+    T2 -->|name + image + UPC found| RES
+    T2 -->|Partial / none / Walmart| T3[Tier 3: Page fetch via ScraperAPI, else direct fetch<br/>Retried up to 2 more times when blocked or empty]
+    T3 --> P[Tier 4: Parse the HTML<br/>JSON-LD Product, Walmart __NEXT_DATA__, Cheerio DOM selectors]
+    P -->|Complete| RES
+    P -->|Page still blocked| FB[Last resort: UPCItemDB by ASIN, or name taken from the URL slug]
+    FB --> RES
+    P -->|Missing UPC| T5[Tier 5: UPCItemDB search by product name<br/>Fuzzy match - the UPC may belong to a different product]
     T5 --> RES
 ```
 
 ### Key Scraper Capabilities:
 - **Amazon CDN URL Cleaning**: Uses regular expressions to strip dynamic resizing tokens (e.g., `._AC_SX679_`) from Amazon image URLs, retrieving full-resolution source photography.
 - **Shortlink Resolution**: Follows redirects on `a.co` and `amzn.to` links while auto-correcting OCR/transcription typos (e.g., `a.co/d/d` → `a.co/d/0`).
-- **Quota Limit Handling**: If ScraperAPI returns a 403 or quota exceeded status, it transparently degrades to direct ASIN extraction and standard DOM scraping.
+- **Quota Limit Handling**: If the structured API fails, or ScraperAPI returns 403 (quota exhausted), the scraper falls back to the UPCItemDB ASIN lookup, then to a direct fetch (mobile user agent for Amazon), then to DOM parsing.
+- **Retail price extraction** (`scrapedPrice`): structured API, then JSON-LD offers, Walmart `__NEXT_DATA__`, Amazon price selectors, meta tags, and finally a `$xx.xx` regex scan of the buy box. Amazon prices above $5,000 are ignored.
+- **Result shape**: `{ name, brand, image, upc, asin, scrapedPrice, error }`.
+- **Time budget**: one product gets 38 s in total across all retries. The Amazon structured call (which costs credits) runs only once, and there is no retry on 401/403.
+- **Accurate hosts and UPCs**: only `amazon.com`, `a.co`, `amzn.to` and `walmart.com` links are accepted (parser) and recognised (scraper). A Walmart `sku` is never used as a UPC. A UPC found by product-name search is accepted only if the result's title shares at least 60% of the product's words; otherwise the UPC stays empty ("N/A").
 
 ---
 
@@ -369,6 +408,8 @@ Implemented in [routing/lib/image.js](file:///c:/Users/Admin/Desktop/Ajay/closeo
 ---
 
 ## 🗄️ Database Schema (Firestore)
+
+> **Cleanup**: `processedUpdates` markers are purged automatically (about 2% of requests delete those older than 24 h); you can also add a Firestore TTL policy on `expireAt`. `mailPending` and `sitePending` both expire after 30 minutes. Pending documents are deleted after a successful draft/publish or on Cancel. `mailPending` also stores a `previewId`.
 
 | Collection | Document ID | Key Fields | Description |
 |:---|:---|:---|:---|
@@ -404,16 +445,16 @@ Telegram-bot-vercel/
 │       ├── master.html        # Responsive Master HTML Email Template for Mailchimp
 │       ├── master.css         # Master email stylesheet
 │       └── master.js          # Template asset helper
-│       ├── master.html        # Responsive Master HTML Email Template for Mailchimp
-│       ├── master.css         # Master email stylesheet
-│       └── master.js          # Template asset helper
+├── scripts/
+│   └── setup-webhook.js       # CLI: verify bot token, show webhook status, register webhook (--force)
 ├── public/
 │   └── index.html             # Operational status health check page
 ├── mailchimp_integration_plan.md # Architectural plan for Mailchimp integration
 ├── BUG_FIX_PLAN.md            # Maintenance and bug fix tracking documentation
 ├── package.json               # Dependencies & scripts
-├── vercel.json                # Vercel deployment configuration (300s function duration)
+├── vercel.json                # Vercel deployment configuration (60 s maxDuration; bundles routing/templates/**)
 ├── README.md                  # Quickstart & operational runbook
+├── BUG_REPORT.md              # Bugs found by code review (B-01 … B-17) with suggested fixes
 └── PROJECT_OVERVIEW.md        # This technical blueprint & system overview
 ```
 
@@ -431,10 +472,13 @@ Telegram-bot-vercel/
 | `MAILCHIMP_API_KEY` | Optional | Mailchimp API v3 key (e.g. `md5hash-us11`). Required for Mail mode. |
 | `MAILCHIMP_MASTER_CAMPAIGN_ID` | Optional | ID of the campaign to clone for audience and tracking settings. |
 | `MAILCHIMP_TEST_EMAILS` | Optional | Comma-separated email addresses to receive draft test broadcasts. |
-| `ALLOWED_CHAT_IDS` | Optional | Comma-separated Telegram Chat IDs for access restriction. |
-| `TELEGRAM_WEBHOOK_SECRET` | Optional | Shared secret token passed in `x-telegram-bot-api-secret-token`. |
+| `ALLOWED_CHAT_IDS` | **Yes** | Comma-separated Telegram Chat IDs allowed to use the bot. **If empty, the bot refuses every chat.** Set it before deploying. |
+| `TELEGRAM_WEBHOOK_SECRET` | Recommended | Shared secret token passed in `x-telegram-bot-api-secret-token`. `scripts/setup-webhook.js` registers it as `secret_token` for you (run with `--force` after setting it). |
 | `SITE_URL` | Optional | Laravel site base URL. Required to enable Publish to Website. |
 | `SITE_API_SECRET` | Optional | `x-api-key` header for the Laravel Bot API. Required with `SITE_URL`. |
+| `MAILCHIMP_LIST_ID`, `MAILCHIMP_FROM_NAME`, `MAILCHIMP_REPLY_TO` | Optional | Only used when `MAILCHIMP_MASTER_CAMPAIGN_ID` is not set (drafts are then created from scratch). |
+| `MAILCHIMP_MASTER_TEMPLATE_ID` | Unused | Legacy; read only by a helper function that nothing calls. |
+| `WEBHOOK_URL` | Optional | Used only by `scripts/setup-webhook.js` to override its built-in default URL. |
 
 ---
 
@@ -446,7 +490,7 @@ vercel --prod
 ```
 
 ### 2. Set Up Telegram Webhook
-Register your Vercel deployment URL with Telegram:
+Register your Vercel deployment URL with Telegram (or run `node scripts/setup-webhook.js --force`, which also sends `TELEGRAM_WEBHOOK_SECRET` as the `secret_token`):
 ```bash
 curl -F "url=https://your-app.vercel.app/api/webhook" \
      -F "secret_token=YOUR_TELEGRAM_WEBHOOK_SECRET" \
@@ -454,8 +498,8 @@ curl -F "url=https://your-app.vercel.app/api/webhook" \
 ```
 
 ### 3. Verify Health Check
-Open `https://your-app.vercel.app` in your browser. The page should display:
+Open `https://your-app.vercel.app/api/webhook` in your browser. A plain GET returns a JSON health report: `status` should be `"healthy"`, and each env var flag and `firebase` should be set/`"ready"`. The root page `https://your-app.vercel.app` only shows a static page:
 ```
-Telegram Bot Webhook is Active
+Bot is running
 ```
 Send `/start` to your bot in Telegram to select your mode and begin processing deals!

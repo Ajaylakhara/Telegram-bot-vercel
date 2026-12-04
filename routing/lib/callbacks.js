@@ -30,7 +30,7 @@ async function handleCallbackQuery(body) {
   const data = cq.data; // e.g. "mail", "field:upc", "change_mode", "fields_done", "toggle_all"
 
   await answerCallbackQuery(cq.id);
-  if (!chatId) return;
+  if (!chatId || typeof data !== "string") return;
 
   const userRef = db.collection("userModes").doc(String(chatId));
 
@@ -46,8 +46,9 @@ async function handleCallbackQuery(body) {
   if (data === "mail" || data === "linkedin" || data === "website") {
     const mode = data;
     const doc = await userRef.get();
-    const savedFields = doc.exists ? (doc.data().fields || {})[mode] || null : null;
-    const defaultFields = savedFields || MODE_FIELDS[mode];
+    const saved = doc.exists ? (doc.data().fields || {})[mode] : null;
+    // An empty saved list is not a usable selection: start from the mode's defaults.
+    const defaultFields = Array.isArray(saved) && saved.length > 0 ? saved : MODE_FIELDS[mode];
 
     await userRef.set(
       { pendingMode: mode, pendingFields: { [mode]: defaultFields } },
@@ -114,8 +115,16 @@ async function handleCallbackQuery(body) {
 
     const docData = doc.data();
     const pendingMode = docData.pendingMode;
+    // Nothing pending = already saved (double-click on Done, or an old keyboard).
+    if (!pendingMode || !MODE_FIELDS[pendingMode]) return;
+
     const pendingFields = docData.pendingFields || {};
     const confirmedFields = pendingFields[pendingMode] || MODE_FIELDS[pendingMode];
+
+    if (confirmedFields.length === 0) {
+      await sendMessage(chatId, "⚠️ Please select at least one field before pressing Done.");
+      return;
+    }
 
     const existingFields = docData.fields || {};
     await userRef.set(
@@ -140,20 +149,35 @@ async function handleCallbackQuery(body) {
     return;
   }
   // ── "✅ Create Mailchimp Draft" ──
-  if (data === "mc_confirm") {
-    // Buttons stay on the preview until the draft is created, so a failed
-    // attempt can simply be retried by pressing the button again.
-    const ok = await createMailchimpDraftFlow(chatId);
-    if (ok) await editMessageReplyMarkup(chatId, msgId, { inline_keyboard: [] }).catch(() => {});
+  // callback_data is "mc_confirm:<previewId>" (older previews: plain "mc_confirm").
+  if (data === "mc_confirm" || data.startsWith("mc_confirm:")) {
+    const previewId = data.split(":")[1] || null;
+    // Several drafts can take a while: run in the background (like the website flow).
+    // The flow removes the buttons itself once nothing is left to create, so a
+    // failed or partial attempt can be retried by pressing the button again.
+    waitUntil(
+      createMailchimpDraftFlow(chatId, { previewId, msgId }).catch((e) =>
+        console.error("[mc_confirm] error:", e.message)
+      )
+    );
     return;
   }
 
   // ── "❌ Cancel" (Mailchimp) ──
-  if (data === "mc_cancel") {
-    // Remove buttons and update preview message
+  if (data === "mc_cancel" || data.startsWith("mc_cancel:")) {
+    const previewId = data.split(":")[1] || null;
+    // Remove buttons from this preview message
     await editMessageReplyMarkup(chatId, msgId, { inline_keyboard: [] }).catch(() => {});
-    // Delete pending data from Firestore
-    await db.collection("mailPending").doc(String(chatId)).delete().catch(() => {});
+
+    const pendingRef = db.collection("mailPending").doc(String(chatId));
+    const snap = await pendingRef.get().catch(() => null);
+    const current = snap && snap.exists ? snap.data() : null;
+    if (previewId && current && current.previewId && current.previewId !== previewId) {
+      // An old preview: a newer one owns the pending data, so leave it alone.
+      await sendMessage(chatId, "\u26A0\uFE0F That preview was already replaced by a newer one. Nothing was cancelled.");
+      return;
+    }
+    await pendingRef.delete().catch(() => {});
     await sendMessage(chatId, "\u274C Mailchimp draft creation cancelled.");
     return;
   }

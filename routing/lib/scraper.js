@@ -6,6 +6,23 @@ const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 // node-fetch error messages contain the full request URL; never log the API key.
 const redactKey = (msg) => String(msg || "").replace(/api_key=[^&\s"')]+/gi, "api_key=***");
 
+// Total time one product may spend in scrapeProduct (all attempts together).
+// The Vercel function limit is 60 s and products are scraped in parallel, so each
+// one must finish well inside it, leaving time to send the replies.
+const SCRAPE_BUDGET_MS = 38000;
+
+// ---------- Exact host matching ----------
+// (Substring checks like url.includes("a.co") also match ikea.com, alibaba.com, ...)
+function hostOf(u) {
+  try { return new URL(String(u)).hostname.toLowerCase(); } catch (_) { return ""; }
+}
+function isAmazonHost(h) {
+  return h === "a.co" || h === "amzn.to" || h === "amazon.com" || h.endsWith(".amazon.com");
+}
+function isWalmartHost(h) {
+  return h === "walmart.com" || h.endsWith(".walmart.com");
+}
+
 // ---------- Amazon image URL cleaner ----------
 // Amazon CDN URLs often contain size/format modifiers like ._AC_UF350,350_QL50_ or ._SY300_SX300_QL70_FMwebp_
 // Stripping them returns the original full-resolution JPEG that Telegram can display.
@@ -157,14 +174,14 @@ async function resolveShortUrl(url) {
 
 // ---------- ScraperAPI Structured Amazon Product API ----------
 // Zero CAPTCHAs, returns clean JSON directly.
-async function scrapeAmazonStructured(asin) {
+async function scrapeAmazonStructured(asin, timeoutMs = 20000) {
   const apiKey = (process.env.SCRAPER_API_KEY || "").trim();
   if (!apiKey || !asin) return null;
   try {
     const url = `https://api.scraperapi.com/structured/amazon/product?api_key=${apiKey}&asin=${asin}&country_code=us`;
     console.log(`[scrape] Fetching structured Amazon data for ASIN: ${asin}`);
     const res = await fetch(url, {
-      signal: AbortSignal.timeout ? AbortSignal.timeout(20000) : undefined,
+      signal: AbortSignal.timeout ? AbortSignal.timeout(timeoutMs) : undefined,
     });
     if (!res.ok) {
       console.log(`[scrape] Structured Amazon API HTTP ${res.status}`);
@@ -224,6 +241,29 @@ async function scrapeAmazonStructured(asin) {
 }
 
 // ---------- UPC lookup by name (last-resort fallback) ----------
+// How many of OUR product-name words must also appear in a search hit's title.
+const UPC_NAME_MATCH_MIN = 0.6;
+
+function significantWords(s) {
+  return String(s || "")
+    .toLowerCase()
+    .replace(/[^a-z0-9\s]/g, " ")
+    .split(/\s+/)
+    .filter((w) => w.length > 2);
+}
+
+/** True when `title` is clearly the same product as `name` (shared words ratio). */
+function titleMatchesName(name, title) {
+  const want = significantWords(name).slice(0, 8);
+  if (want.length === 0) return false;
+  const have = new Set(significantWords(title));
+  const hits = want.filter((w) => have.has(w)).length;
+  return hits / want.length >= UPC_NAME_MATCH_MIN;
+}
+
+// A fuzzy text search can return a DIFFERENT product, so a hit is only accepted
+// when its title matches our product name. Otherwise the UPC stays empty ("N/A")
+// rather than showing a wrong barcode.
 async function lookupUpcByName(name) {
   if (!name || name.length < 5) return "";
   try {
@@ -234,8 +274,10 @@ async function lookupUpcByName(name) {
     );
     if (res.ok) {
       const data = await res.json();
-      if (data && data.items && data.items.length > 0 && data.items[0].upc) {
-        return data.items[0].upc;
+      const items = (data && Array.isArray(data.items)) ? data.items : [];
+      for (const item of items) {
+        const upc = item && item.upc ? String(item.upc).trim() : "";
+        if (/^\d{12,14}$/.test(upc) && titleMatchesName(name, item.title)) return upc;
       }
     }
   } catch (_) { }
@@ -271,9 +313,18 @@ async function lookupByAsin(asin) {
  * Scrapes a single product URL (Amazon or Walmart) and returns:
  * { name, brand, image, upc, asin, scrapedPrice, error }
  */
-async function scrapeProduct(url, retryCount = 0) {
+async function scrapeProduct(url, retryCount = 0, ctx = null) {
   const result = { name: "", brand: "", image: "", upc: "", asin: "", scrapedPrice: null, error: null };
   const MAX_RETRIES = 2;
+
+  // ctx is shared by every retry of ONE product: a single overall deadline, and a
+  // flag so the (credit-costing) structured Amazon call is only made once.
+  if (!ctx) ctx = { deadline: Date.now() + SCRAPE_BUDGET_MS, structuredTried: false };
+  const left = () => ctx.deadline - Date.now();
+  // Never let a single request outlive the remaining budget (but allow a short minimum).
+  const cap = (ms) => Math.max(1500, Math.min(ms, left()));
+  if (left() <= 0) return result;
+
   try {
     // 1. Resolve short URLs (a.co, amzn.to)
     let normalizedUrl = url;
@@ -287,12 +338,8 @@ async function scrapeProduct(url, retryCount = 0) {
       console.log(`[scrape] Normalized Walmart URL: ${url} → ${normalizedUrl}`);
     }
 
-    const isWalmart = normalizedUrl.includes("walmart.com");
-    const isAmazon =
-      normalizedUrl.includes("amazon.com") ||
-      normalizedUrl.includes("a.co") ||
-      url.includes("amazon.com") ||
-      url.includes("a.co");
+    const isWalmart = isWalmartHost(hostOf(normalizedUrl));
+    const isAmazon = isAmazonHost(hostOf(normalizedUrl)) || isAmazonHost(hostOf(url));
 
     // 3. Early ASIN extraction
     const earlyAsin = extractAsin(normalizedUrl) || extractAsin(url);
@@ -302,8 +349,9 @@ async function scrapeProduct(url, retryCount = 0) {
 
     // 4. Amazon fast-path: ScraperAPI's structured Amazon Product API
     if (isAmazon && result.asin) {
-      if (SCRAPER_API_KEY) {
-        const structured = await scrapeAmazonStructured(result.asin);
+      if (SCRAPER_API_KEY && !ctx.structuredTried) {
+        ctx.structuredTried = true; // retries must not spend another credit on the same call
+        const structured = await scrapeAmazonStructured(result.asin, cap(20000));
         if (structured && structured.name) {
           result.name = structured.name;
           result.brand = structured.brand;
@@ -379,7 +427,7 @@ async function scrapeProduct(url, retryCount = 0) {
       console.log(`[scrape] Using ScraperAPI for: ${fetchUrl}`);
       try {
         pageRes = await fetch(scraperUrl, {
-          signal: AbortSignal.timeout ? AbortSignal.timeout(30000) : undefined,
+          signal: AbortSignal.timeout ? AbortSignal.timeout(cap(30000)) : undefined,
         });
       } catch (e) {
         console.warn(`[scrape] ScraperAPI error: ${e.message}`);
@@ -406,7 +454,7 @@ async function scrapeProduct(url, retryCount = 0) {
         : headers;
       pageRes = await fetch(fetchUrl, {
         headers: directHeaders,
-        signal: AbortSignal.timeout ? AbortSignal.timeout(10000) : undefined,
+        signal: AbortSignal.timeout ? AbortSignal.timeout(cap(10000)) : undefined,
       });
       resolvedUrl = pageRes.url || fetchUrl;
       if (resolvedUrl !== fetchUrl) console.log(`[scrape] Redirect: ${fetchUrl} → ${resolvedUrl}`);
@@ -432,10 +480,12 @@ async function scrapeProduct(url, retryCount = 0) {
       pageRes.status === 403;
 
     if (isBlocked) {
-      if (SCRAPER_API_KEY && pageRes.status !== 403 && retryCount < MAX_RETRIES) {
+      // No retry on 401/403 (bad key / quota: retrying only wastes time) or when the budget is nearly used up.
+      if (SCRAPER_API_KEY && pageRes.status !== 403 && pageRes.status !== 401 &&
+          retryCount < MAX_RETRIES && left() > 8000) {
         console.log(`[scrape] Blocked on attempt ${retryCount + 1}/${MAX_RETRIES + 1} (${pageTitle}), retrying via ScraperAPI...`);
         await sleep(1000);
-        return scrapeProduct(url, retryCount + 1);
+        return scrapeProduct(url, retryCount + 1, ctx);
       }
       // Last-resort fallback: ASIN lookup or URL slug
       if (isAmazon && result.asin && !result.name) {
@@ -466,9 +516,9 @@ async function scrapeProduct(url, retryCount = 0) {
           : (typeof imgData === "string" ? imgData : "");
       }
       if (!result.upc) {
+        // Only real barcodes. (Walmart's "sku" is an internal item id, NOT a UPC.)
         if (data.gtin13) result.upc = data.gtin13;
         else if (data.gtin) result.upc = data.gtin;
-        else if (data.sku && isWalmart) result.upc = data.sku;
       }
       if (!result.brand && data.brand) {
         const b = data.brand;
@@ -502,7 +552,7 @@ async function scrapeProduct(url, retryCount = 0) {
       for (const data of allBlocks) {
         const type = (data["@type"] || "").toLowerCase();
         if (type === "itemlist" || type === "breadcrumblist" || type === "website") continue;
-        const hasProductFields = data.image || data.gtin13 || data.gtin || (data.sku && isWalmart);
+        const hasProductFields = data.image || data.gtin13 || data.gtin || (data.sku && isWalmart); // sku only identifies a product block, never used as UPC
         if (data.name && hasProductFields) {
           extractFromBlock(data);
           break;
@@ -785,13 +835,12 @@ async function scrapeProduct(url, retryCount = 0) {
     }
 
     // --- ASIN extraction (Amazon only) ---
-    const isAmazonUrl = resolvedUrl.includes("amazon.com") || url.includes("amazon.com") ||
-      resolvedUrl.includes("a.co") || url.includes("a.co");
+    const isAmazonUrl = isAmazonHost(hostOf(resolvedUrl)) || isAmazonHost(hostOf(url));
     if (isAmazonUrl) {
       const urlAsin = resolvedUrl.match(/\/(?:dp|gp\/product)\/([A-Z0-9]{10})(?:[\/?#]|$)/i);
       if (urlAsin) result.asin = urlAsin[1].toUpperCase();
 
-      if (!result.asin && url.includes("a.co/")) {
+      if (!result.asin && hostOf(url) === "a.co") {
         const shortAsin = url.match(/a\.co\/d\/([A-Z0-9]{10})(?:[\/?#]|$)/i);
         if (shortAsin) result.asin = shortAsin[1].toUpperCase();
       }
@@ -919,11 +968,11 @@ async function scrapeProduct(url, retryCount = 0) {
 
     // Page loaded fine but nothing found at all — retry before giving up
     if (!result.name && !result.upc && !result.image) {
-      if (retryCount < MAX_RETRIES) {
+      if (retryCount < MAX_RETRIES && left() > 8000) {
         const delay = 1000;
         console.log(`[scrape] No data on attempt ${retryCount + 1}, retrying after ${delay}ms...`);
         await sleep(delay);
-        return scrapeProduct(url, retryCount + 1);
+        return scrapeProduct(url, retryCount + 1, ctx);
       }
       console.log(`[scrape] No data extracted after ${retryCount + 1} attempt(s) for: ${resolvedUrl}`);
     }
@@ -933,4 +982,4 @@ async function scrapeProduct(url, retryCount = 0) {
   return result;
 }
 
-module.exports = { scrapeProduct, sleep };
+module.exports = { scrapeProduct, sleep, hostOf, isAmazonHost, isWalmartHost, titleMatchesName };

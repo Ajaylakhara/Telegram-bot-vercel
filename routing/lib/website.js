@@ -100,9 +100,9 @@ function classifyUrl(url) {
   if (!url) return {};
   try {
     const host = new URL(url).hostname.toLowerCase();
-    if (host.includes("walmart.com")) return { walmart_link: url };
-    if (host.includes("amazon.com") || host.includes("a.co") || host.includes("amzn.to"))
-      return { amz_link: url };
+    const is = (d) => host === d || host.endsWith("." + d);
+    if (is("walmart.com")) return { walmart_link: url };
+    if (is("amazon.com") || host === "a.co" || host === "amzn.to") return { amz_link: url };
   } catch (_) { /* ignore */ }
   return {};
 }
@@ -415,10 +415,8 @@ async function publishSiteFlow(chatId) {
     return false;
   }
 
-  const { products, categoryId, categories } = claim.data;
+  const { products, categoryId } = claim.data;
 
-  // Validate required fields across all products
-  const allMissingRequired = products.every((p) => missingRequired(p).length > 0);
   if (!categoryId) {
     await sendMessage(chatId, "❌ No category selected. Please pick a category first.");
     await pendingRef.update({ processing: false }).catch(() => {});
@@ -460,8 +458,9 @@ async function publishSiteFlow(chatId) {
       await pendingRef.delete().catch(() => {});
     } else if (successes.length > 0) {
       // Keep only failed products so user can retry
+      // Strip the image Buffer (_sq): it is rebuilt on retry and must not bloat the Firestore doc.
       await pendingRef.update({
-        products:    failures.map((f) => f.product),
+        products:    failures.map((f) => { const { _sq, ...rest } = f.product; return rest; }),
         processing:  false,
         processingAt: 0,
       }).catch(() => {});
@@ -569,7 +568,12 @@ async function handleSiteCallback(chatId, msgId, data) {
 
   // ── site_confirm_blocked (required fields missing) ──
   if (data === "site_confirm_blocked") {
-    await sendMessage(chatId, "❌ Cannot publish: one or more required fields (name, price, units) are missing. Reply with the value to fill them in.");
+    await sendMessage(
+      chatId,
+      "❌ Cannot publish: one or more required fields (name, price, units) are missing.\n" +
+      "Please send the link(s) again and include the price and units, for example:\n" +
+      "https://www.amazon.com/dp/XXXXXXXXXX $3.50 600 Units"
+    );
     return;
   }
 
@@ -657,19 +661,23 @@ async function handleSiteCallback(chatId, msgId, data) {
       })
       .join("\n");
 
+    // PLAIN TEXT on purpose (no parse_mode): scraped product names often contain
+    // _ * ` [ which make Telegram reject a Markdown message, and then the
+    // "Post to Website" button would never appear.
     const summaryText =
-      `📂 Category: *${catName}*\n\n` +
+      `📂 Category: ${catName}\n\n` +
       `📦 ${products.length} product(s):\n${productLines}\n\n` +
       (allGood ? "Ready to post to the website." : "⚠️ Some required fields are missing (see above).");
 
-    await editMessageText(
+    const edited = await editMessageText(
       chatId, msgId,
       summaryText,
-      {
-        parse_mode:   "Markdown",
-        reply_markup: buildConfirmKeyboard(allGood),
-      }
+      { reply_markup: buildConfirmKeyboard(allGood) }
     );
+    if (edited && edited.ok === false && !/not modified/i.test(edited.description || "")) {
+      // Never leave the user without the confirm buttons.
+      await sendMessage(chatId, summaryText, { reply_markup: buildConfirmKeyboard(allGood) });
+    }
     return;
   }
 

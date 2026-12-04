@@ -101,27 +101,44 @@ async function answerCallbackQuery(callbackQueryId) {
   }
 }
 
+/** Logs a failed Telegram reply (ignores the harmless "message is not modified"). */
+async function logTelegramFailure(method, res) {
+  try {
+    const json = await res.json();
+    if (json && json.ok === false && !/not modified/i.test(json.description || "")) {
+      console.error(`[telegram] ${method} failed: ${json.description}`);
+    }
+    return json;
+  } catch (_) {
+    return { ok: false, description: "invalid response" };
+  }
+}
+
 async function editMessageText(chatId, messageId, text, extra = {}) {
   try {
-    await telegramFetch("editMessageText", {
+    const res = await telegramFetch("editMessageText", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({ chat_id: chatId, message_id: messageId, text, ...extra }),
     });
+    return await logTelegramFailure("editMessageText", res);
   } catch (e) {
     console.error("editMessageText error:", e);
+    return { ok: false, description: e.message };
   }
 }
 
 async function editMessageReplyMarkup(chatId, messageId, replyMarkup) {
   try {
-    await telegramFetch("editMessageReplyMarkup", {
+    const res = await telegramFetch("editMessageReplyMarkup", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({ chat_id: chatId, message_id: messageId, reply_markup: replyMarkup }),
     });
+    return await logTelegramFailure("editMessageReplyMarkup", res);
   } catch (e) {
     console.error("editMessageReplyMarkup error:", e);
+    return { ok: false, description: e.message };
   }
 }
 

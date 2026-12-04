@@ -99,6 +99,8 @@ async function main() {
     MAILCHIMP_LIST_ID: !!process.env.MAILCHIMP_LIST_ID,
     SITE_URL: !!process.env.SITE_URL,
     SITE_API_SECRET: !!process.env.SITE_API_SECRET,
+    ALLOWED_CHAT_IDS: !!process.env.ALLOWED_CHAT_IDS,
+    TELEGRAM_WEBHOOK_SECRET: !!process.env.TELEGRAM_WEBHOOK_SECRET,
   };
   
   let allSet = true;
@@ -117,9 +119,17 @@ async function main() {
 
 async function registerWebhook() {
   console.log(`\n📡 Registering webhook: ${WEBHOOK_URL}`);
+  // The server only accepts updates carrying this secret (when TELEGRAM_WEBHOOK_SECRET
+  // is set there), so the SAME value must be registered here.
+  const secret = (process.env.TELEGRAM_WEBHOOK_SECRET || "").trim();
+  if (!secret) {
+    console.warn("⚠️  TELEGRAM_WEBHOOK_SECRET is not set: the webhook is registered WITHOUT a secret token.");
+    console.warn("    Anyone who knows the URL could send fake updates. Set it in .env and in Vercel, then re-run with --force.");
+  }
   const result = await apiCall("setWebhook", {
     url: WEBHOOK_URL,
     allowed_updates: ["message", "callback_query"],
+    ...(secret ? { secret_token: secret } : {}),
   });
   if (result.ok) {
     console.log("✅ Webhook registered successfully!");

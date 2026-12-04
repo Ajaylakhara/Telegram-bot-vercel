@@ -7,6 +7,18 @@
  * one per product URL found in the message.
  * moq and condition are null when not present in the message.
  */
+/**
+ * Only Amazon (amazon.com, a.co, amzn.to) and Walmart (walmart.com) product links
+ * are accepted. Anything else is ignored, so the bot can't be used to make the
+ * server fetch arbitrary URLs.
+ */
+function isSupportedProductUrl(url) {
+  let host = "";
+  try { host = new URL(String(url)).hostname.toLowerCase(); } catch (_) { return false; }
+  const is = (d) => host === d || host.endsWith("." + d);
+  return is("amazon.com") || host === "a.co" || host === "amzn.to" || is("walmart.com");
+}
+
 function parseMultiProduct(text) {
   const lines = text
     .split("\n")
@@ -63,7 +75,9 @@ function parseMultiProduct(text) {
     const urlMatch = lines[i].match(/https?:\/\/\S+/);
     if (!urlMatch) continue;
 
-    const url = urlMatch[0];
+    // Drop trailing punctuation that is part of the sentence, not the link: "(…url)" "url,"
+    const url = urlMatch[0].replace(/[)\]},.;:!?'"]+$/, "");
+    if (!isSupportedProductUrl(url)) continue;
     let units = null;
     let price = null; // start null; fall back to globalPrice only at the end
     let exp = null;
@@ -119,4 +133,4 @@ function parseMultiProduct(text) {
   return products;
 }
 
-module.exports = { parseMultiProduct };
+module.exports = { parseMultiProduct, isSupportedProductUrl };

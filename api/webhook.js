@@ -130,12 +130,18 @@ async function mailPreviewFlow(chatId, parsedProducts, fields) {
       return;
     }
 
-    // Save scraped data to Firestore so the button handler can use it
+    // Save scraped data to Firestore so the button handler can use it.
+    // previewId ties the buttons of THIS preview to THIS data (a newer preview
+    // overwrites the doc, and old buttons must not act on the new data).
+    const previewId = Date.now().toString(36) + Math.random().toString(36).slice(2, 6);
     const pendingRef = db.collection("mailPending").doc(String(chatId));
     await pendingRef.set({
       products: successful,
       fields,
       createdAt: Date.now(),
+      previewId,
+      processing: false,
+      processingAt: 0,
     });
 
     const sel = new Set(fields);
@@ -183,8 +189,8 @@ async function mailPreviewFlow(chatId, parsedProducts, fields) {
     // Final confirm message with buttons
     const confirmKeyboard = {
       inline_keyboard: [[
-        { text: "\u2705 Create Mailchimp Draft", callback_data: "mc_confirm" },
-        { text: "\u274C Cancel",                   callback_data: "mc_cancel"  },
+        { text: "\u2705 Create Mailchimp Draft", callback_data: `mc_confirm:${previewId}` },
+        { text: "\u274C Cancel",                   callback_data: `mc_cancel:${previewId}`  },
       ]],
     };
 
@@ -200,11 +206,25 @@ async function mailPreviewFlow(chatId, parsedProducts, fields) {
   }
 }
 
-/** Optional allowlist: ALLOWED_CHAT_IDS="123,456". Empty/unset = everyone (old behaviour). */
+/**
+ * Allow-list: ALLOWED_CHAT_IDS="123,456".
+ * FAIL CLOSED: if the variable is empty/unset nobody is allowed, because this
+ * bot can spend scraper credits, create Mailchimp drafts and publish to the website.
+ */
 function isAllowedChat(chatId) {
   const raw = (process.env.ALLOWED_CHAT_IDS || "").trim();
-  if (!raw) return true;
+  if (!raw) return false;
   return raw.split(",").map((x) => x.trim()).includes(String(chatId));
+}
+
+/** Deletes dedup markers older than 24 h (Telegram never retries that late). */
+async function cleanupProcessedUpdates() {
+  const cutoff = Date.now() - 24 * 60 * 60 * 1000;
+  const snap = await db.collection("processedUpdates").where("ts", "<", cutoff).limit(300).get();
+  if (snap.empty) return;
+  const batch = db.batch();
+  snap.docs.forEach((d) => batch.delete(d.ref));
+  await batch.commit();
 }
 
 module.exports = async (req, res) => {
@@ -223,6 +243,11 @@ module.exports = async (req, res) => {
         MAILCHIMP_LIST_ID: !!(process.env.MAILCHIMP_LIST_ID || "").trim(),
         SITE_URL: !!(process.env.SITE_URL || "").trim(),
         SITE_API_SECRET: !!(process.env.SITE_API_SECRET || "").trim(),
+        ALLOWED_CHAT_IDS: !!(process.env.ALLOWED_CHAT_IDS || "").trim(),
+      },
+      security: {
+        // Informational: the bot works without it, but forged updates are only blocked when set.
+        TELEGRAM_WEBHOOK_SECRET: !!(process.env.TELEGRAM_WEBHOOK_SECRET || "").trim(),
       },
       firebase: isFirebaseReady ? "ready" : "NOT READY — check env vars",
     };
@@ -244,6 +269,21 @@ module.exports = async (req, res) => {
   // Telegram API, so users can still open the mode menu during a Firestore outage.
   const incomingMessage = body.message?.text;
   const incomingChatId = body.callback_query?.message?.chat?.id ?? body.message?.chat?.id;
+
+  // ----- Allow-list (applies to EVERYTHING, including /start) -----
+  if (incomingChatId && !isAllowedChat(incomingChatId)) {
+    console.log(`[handler] Ignoring update from non-allowed chat ${incomingChatId}`);
+    // Only when the allow-list is not configured at all, tell the chat its id so the
+    // admin can add it. Once a list exists, strangers get no reply.
+    if (!(process.env.ALLOWED_CHAT_IDS || "").trim() && body.message) {
+      await sendMessage(
+        incomingChatId,
+        `⛔ This bot is not enabled for this chat yet.\nChat ID: ${incomingChatId}\nAsk the admin to add it to ALLOWED_CHAT_IDS.`
+      ).catch(() => {});
+    }
+    return res.status(200).send("OK");
+  }
+
   if (incomingMessage && incomingChatId) {
     const trimmedLower = incomingMessage.trim().toLowerCase();
     if (trimmedLower === "/start" || trimmedLower === "start" || trimmedLower.startsWith("/start@")) {
@@ -266,21 +306,29 @@ module.exports = async (req, res) => {
     return res.status(200).send("OK");
   }
 
-  if (incomingChatId && !isAllowedChat(incomingChatId)) {
-    console.log(`[handler] Ignoring update from non-allowed chat ${incomingChatId}`);
-    return res.status(200).send("OK");
-  }
-
   // ----- Deduplication (Telegram retries webhooks that don't respond in ~5s) -----
+  // create() is atomic: it fails with ALREADY_EXISTS if another request got there
+  // first, so two simultaneous retries can never both be processed.
   const updateId = body.update_id;
   if (updateId) {
-    const updateRef = db.collection("processedUpdates").doc(String(updateId));
-    const existing = await updateRef.get();
-    if (existing.exists) {
-      console.log(`[handler] Duplicate update_id ${updateId}, ignoring.`);
-      return res.status(200).send("OK");
+    try {
+      await db.collection("processedUpdates").doc(String(updateId)).create({
+        ts: Date.now(),
+        // Optional: add a Firestore TTL policy on "expireAt" to purge these automatically.
+        expireAt: new Date(Date.now() + 24 * 60 * 60 * 1000),
+      });
+    } catch (err) {
+      if (err && (err.code === 6 || /already exists/i.test(err.message || ""))) {
+        console.log(`[handler] Duplicate update_id ${updateId}, ignoring.`);
+        return res.status(200).send("OK");
+      }
+      // Firestore hiccup: better to process the update than to drop it or return a 500.
+      console.error("[handler] Dedup check failed, continuing without it:", err.message);
     }
-    await updateRef.set({ ts: Date.now() });
+    // Housekeeping (~2% of requests): remove old markers so the collection can't grow forever.
+    if (Math.random() < 0.02) {
+      waitUntil(cleanupProcessedUpdates().catch((e) => console.error("[cleanup] failed:", e.message)));
+    }
   }
 
   try {
@@ -298,7 +346,11 @@ module.exports = async (req, res) => {
     const modeDoc = await db.collection("userModes").doc(String(chatId)).get();
 
     const mode = modeDoc.exists ? modeDoc.data().mode : null;
-    const savedFields = modeDoc.exists ? (modeDoc.data().fields || {})[mode] || MODE_FIELDS[mode] : null;
+    // An empty saved list (old "None" selection) falls back to the mode's default fields.
+    const savedList = modeDoc.exists ? (modeDoc.data().fields || {})[mode] : null;
+    const savedFields = modeDoc.exists
+      ? (Array.isArray(savedList) && savedList.length > 0 ? savedList : MODE_FIELDS[mode])
+      : null;
 
     if (!mode) {
       await sendMessage(chatId, "Please use /start to select a mode first.");
@@ -341,22 +393,23 @@ module.exports = async (req, res) => {
       }
     }
 
-    console.log(`[handler] Scraping ${products.length} products in parallel...`);
-    const scrapedResults = await Promise.all(
-      products.map((p) => scrapeProduct(p.url).then((info) => ({ ...p, ...info })))
-    );
-
+    // ----- Standard flow (LinkedIn, or Website without SITE_* env) -----
+    // Run in the background and answer Telegram immediately, like the other flows.
+    // standardProductFlow sends the "Scraping..." notice and its own error message.
+    console.log(`[handler] Scraping ${products.length} products in background...`);
     const fields = savedFields || MODE_FIELDS[mode];
-    await prepareSquareImages(scrapedResults, fields);
-    for (const product of scrapedResults) {
-      await sendProductReply(chatId, mode, product, fields);
-      if (scrapedResults.length > 5) await sleep(200); // gentle throttle for large batches
-    }
-
+    waitUntil(
+      standardProductFlow(chatId, mode, products, fields).catch((e) =>
+        console.error("[standard] error:", e)
+      )
+    );
     return res.status(200).send("OK");
 
   } catch (err) {
     console.error("[handler] Unhandled error:", err);
+    if (incomingChatId) {
+      await sendMessage(incomingChatId, "⚠️ Something went wrong. Please try again.").catch(() => {});
+    }
   }
 
   return res.status(200).send("OK");

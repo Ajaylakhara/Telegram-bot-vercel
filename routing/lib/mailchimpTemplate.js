@@ -162,15 +162,38 @@ function buildSubject(products) {
   return `${siren}${brand}${priceStr}${unitsStr}`.slice(0, 150);
 }
 
+/**
+ * Makes master.html safe to send as an email:
+ *   - <link href="master.css">  -> replaced by an inline <style> block (an email
+ *     client cannot fetch a relative stylesheet, so mobile/padding rules were lost)
+ *   - <script src="master.js">  -> removed (scripts never run in email; it is only
+ *     a helper for previewing master.html in a browser)
+ * master.html / master.css stay the single source of truth on disk.
+ */
+function inlineMasterAssets(html, css) {
+  let out = html;
+  if (css && css.trim()) {
+    const styleTag = `<style type="text/css">\n${css}\n</style>`;
+    out = out.replace(/<link\b[^>]*href=["']master\.css["'][^>]*>/i, () => styleTag);
+  } else {
+    out = out.replace(/<link\b[^>]*href=["']master\.css["'][^>]*>/i, () => "");
+  }
+  out = out.replace(/<script\b[^>]*src=["']master\.js["'][^>]*>\s*<\/script>/i, () => "");
+  return out;
+}
+
 /** Reads the master email HTML that ships with the project. */
 function loadMasterHtml() {
   const fs = require("fs");
   const path = require("path");
-  const file = path.join(__dirname, "..", "templates", "master.html");
+  const dir = path.join(__dirname, "..", "templates");
+  const file = path.join(dir, "master.html");
   try {
-    const html = fs.readFileSync(file, "utf8");
-    if (!html || html.length < 100) throw new Error("empty");
-    return html;
+    const raw = fs.readFileSync(file, "utf8");
+    if (!raw || raw.length < 100) throw new Error("empty");
+    let css = "";
+    try { css = fs.readFileSync(path.join(dir, "master.css"), "utf8"); } catch (_) { /* optional */ }
+    return inlineMasterAssets(raw, css);
   } catch (e) {
     const err = new Error(`Master email file not readable (${file}): ${e.message}`);
     err.code = "master_file_missing";
@@ -312,6 +335,7 @@ module.exports = {
   getTemplateName,
   buildSubject,
   loadMasterHtml,
+  inlineMasterAssets,
   // Exported for testing
   escHtml,
   neutralizeMergeTags,

@@ -146,7 +146,11 @@ async function handleInventoryMessage(chatId, message) {
   // Retry pass: re-scrape any product that came back with no data, so a
   // single blocked request doesn't leave a permanent gap in the sheet.
   const INVENTORY_MAX_RETRIES = 2;
+  const inventoryStartedAt = Date.now();
   for (let attempt = 1; attempt <= INVENTORY_MAX_RETRIES; attempt++) {
+    // Stay inside the 60 s function limit: skip extra passes once ~25 s are used,
+    // so the Excel file is still built and sent.
+    if (Date.now() - inventoryStartedAt > 25000) break;
     const failedIndices = scrapedResults
       .map((r, i) => (!r.name || r.name === "" ? i : -1))
       .filter((i) => i >= 0);
