@@ -19,12 +19,14 @@ test("the timeout is 1.5 s", () => {
   assert.equal(SETTINGS_TIMEOUT_MS, 1500);
 });
 
+// CHANGED IN STEP 7: the schema gains pausedAt (null by default), the time the bot was paused.
 test("defaults match the agreed schema and are a fresh object each call", () => {
   const d = defaultSettings();
   assert.deepEqual(d, {
     keyMode: "auto",
     failover: true,
     paused: false,
+    pausedAt: null,
     alertsOn: true,
     tiers: { structured: true, upcitemdb: true, scraperPage: true, direct: true },
     keys: {

@@ -295,7 +295,8 @@ async function createKeySession(opts = {}) {
       ? `[keys] ScraperAPI key #${st.current.id} (${maskKey(st.current.key)}) | mode=${settings.keyMode} (${initial.reason})`
       : `[keys] No ScraperAPI key in use | mode=${settings.keyMode} (${initial.reason}), configured=${configured.length}`
   );
-  if (!st.current && /all-exhausted$/.test(initial.reason)) {
+  // A paused flow scrapes nothing, so it must not raise the flow-start "all keys exhausted" alert.
+  if (!st.current && /all-exhausted$/.test(initial.reason) && !settings.paused) {
     alertTask("lastCriticalAlertAt", false, () => criticalAlertText(null));
   }
 

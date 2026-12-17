@@ -119,23 +119,29 @@ test("parseCallback: only the exact absolute actions are known", () => {
 // Rendering
 // ---------------------------------------------------------------------------------------
 
-test("main menu, all keys ok: 'Scraper key: Auto (now Key 1)', failover ON, three buttons", () => {
+// CHANGED IN STEP 6: the main menu has a fourth row (Admin alerts), so the button list and the
+// callback list grow by one. Everything else in these assertions is as in Step 5.
+// CHANGED IN STEP 7: a fifth row (Pause bot) and the shorter alerts button ("🔔 Admin alerts: ON").
+test("main menu, all keys ok: 'Scraper key: Auto (now Key 1)', failover ON, alerts ON, pause OFF, five buttons", () => {
   const v = menu.renderMain(settingsWith(), ENV, NOW);
   assert.ok(v.text.includes("Scraper key: Auto (now Key 1)"));
   assert.ok(v.text.includes("Auto-failover: ON"));
   assert.deepEqual(labels(v), [
     "🔑 Scraper key: Auto (now Key 1)",
     "🔁 Auto-failover: ON (only when a key is pinned)",
+    "🔔 Admin alerts: ON",
+    "⏸️ Pause bot: OFF",
     "❌ Close",
   ]);
-  assert.deepEqual(datas(v), ["st:ks", "st:f:0", "st:x"]);
+  assert.deepEqual(datas(v), ["st:ks", "st:f:0", "st:a:0", "st:p:1", "st:x"]); // CHANGED IN STEP 7: + st:p:1
 });
 
 test("failover button: absolute target (ON shows st:f:0, OFF shows st:f:1) and always says it matters only when pinned", () => {
   const on = menu.renderMain(settingsWith({ failover: true }), ENV, NOW);
   const off = menu.renderMain(settingsWith({ failover: false }), ENV, NOW);
-  assert.deepEqual(datas(on), ["st:ks", "st:f:0", "st:x"]);
-  assert.deepEqual(datas(off), ["st:ks", "st:f:1", "st:x"]);
+  // CHANGED IN STEP 7: + st:p:1 (the Pause bot row)
+  assert.deepEqual(datas(on), ["st:ks", "st:f:0", "st:a:0", "st:p:1", "st:x"]);
+  assert.deepEqual(datas(off), ["st:ks", "st:f:1", "st:a:0", "st:p:1", "st:x"]);
   for (const v of [on, off]) {
     assert.ok(labels(v)[1].includes("only when a key is pinned"), labels(v)[1]);
     assert.ok(v.text.includes("Auto always fails over"), "body explains that Auto always fails over");
@@ -213,7 +219,7 @@ test("every button of every rendered menu is plain data: under 64 bytes, known t
           assert.ok(d.startsWith("st:"), d);
           assert.notEqual(menu.parseCallback(d), null, `unknown button data: ${d}`);
         }
-        for (const b of v.reply_markup.inline_keyboard.flat()) assert.ok(b.text.length > 0 && b.text.length <= 64, b.text);
+        for (const b of v.reply_markup.inline_keyboard.flat()) assert.ok(b.text.length > 0 && b.text.length <= 64, b.text); // CHANGED IN STEP 7: guard back to 64 characters (Step 6 had raised it to 80 for the long alerts button, now shortened)
       }
     }
   }
@@ -444,7 +450,7 @@ test("st:f:0 / st:f:1: writes ONLY failover, updatedBy, updatedAt, then shows th
   assert.deepEqual(ctx.w.stats.sets[0].data, { failover: false, updatedBy: 222, updatedAt: NOW });
   assert.equal(ctx.doc().keyMode, "2", "keyMode untouched");
   assert.ok(off.edits[0].text.includes("Auto-failover: OFF"));
-  assert.deepEqual(datas({ reply_markup: off.edits[0].extra.reply_markup }), ["st:ks", "st:f:1", "st:x"]);
+  assert.deepEqual(datas({ reply_markup: off.edits[0].extra.reply_markup }), ["st:ks", "st:f:1", "st:a:0", "st:p:1", "st:x"]); // CHANGED IN STEP 7: + st:p:1
 
   const on = await press(ctx, "st:f:1");
   assert.equal(on.writes, 1);

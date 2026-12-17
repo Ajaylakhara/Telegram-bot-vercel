@@ -5,6 +5,7 @@ const { parseMultiProduct } = require("../routing/lib/parser");
 const { scrapeProduct, sleep } = require("../routing/lib/scraper");
 const { createKeySession, flushKeySession } = require("../routing/lib/scraperKeys");
 const { isSettingsCommand, handleSettingsCommand } = require("../routing/lib/settingsMenu");
+const { pausedNotice } = require("../routing/lib/pauseGate");
 const { MODE_FIELDS, formatCaption } = require("../routing/lib/format");
 const { isInventoryMessage, handleInventoryMessage } = require("../routing/lib/inventory");
 const { handleCallbackQuery, MODE_SELECT_KEYBOARD } = require("../routing/lib/callbacks");
@@ -68,9 +69,16 @@ async function sendProductReply(chatId, mode, product, fields) {
 }
 
 async function standardProductFlow(chatId, mode, products, fields) {
-  // One settings read for this whole flow, started now so it overlaps the Telegram call.
+  // One settings read for this whole flow (it also tells us whether the bot is paused).
   const keySessionPromise = createKeySession();
   try {
+    // PAUSE GATE: once the session is ready, before the "Scraping..." message and before any fetch.
+    const keySession = await keySessionPromise;
+    if (keySession.paused) {
+      await pausedNotice(chatId, sendMessage);
+      return;
+    }
+
     const acknowledgement = await sendMessage(
       chatId,
       `🔍 Scraping ${products.length} product(s)… please wait.`
@@ -79,7 +87,6 @@ async function standardProductFlow(chatId, mode, products, fields) {
       console.error("[handler] Could not send product-processing acknowledgement:", acknowledgement.description);
     }
 
-    const keySession = await keySessionPromise;
     const scrapedResults = await Promise.all(
       products.map((p) => scrapeProduct(p.url, 0, null, keySession).then((info) => ({ ...p, ...info })))
     );
@@ -119,13 +126,20 @@ async function standardProductFlow(chatId, mode, products, fields) {
  * @param {string[]}      fields          - Enabled field keys from Firestore
  */
 async function mailPreviewFlow(chatId, parsedProducts, fields) {
-  // One settings read for this whole flow, started now so it overlaps the Telegram call.
+  // One settings read for this whole flow (it also tells us whether the bot is paused).
   const keySessionPromise = createKeySession();
   try {
+    // PAUSE GATE: once the session is ready, before the "Scraping..." message and before any fetch.
+    // Nothing is written to mailPending while paused.
+    const keySession = await keySessionPromise;
+    if (keySession.paused) {
+      await pausedNotice(chatId, sendMessage);
+      return;
+    }
+
     await sendMessage(chatId, `\uD83D\uDD0D Scraping ${parsedProducts.length} product(s)\u2026 please wait.`);
 
     // Scrape all products in parallel
-    const keySession = await keySessionPromise;
     const results = await Promise.all(
       parsedProducts.map(async (p) => {
         const info = await scrapeProduct(p.url, 0, null, keySession);

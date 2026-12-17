@@ -3,6 +3,7 @@ const { parseMultiProduct } = require("./parser");
 const { scrapeProduct, sleep } = require("./scraper");
 const { createKeySession, flushKeySession } = require("./scraperKeys");
 const { sendMessage, sendDocument } = require("./telegram");
+const { pausedNotice } = require("./pauseGate");
 
 /**
  * True when the message should be treated as a wholesale/inventory deal
@@ -137,13 +138,20 @@ async function handleInventoryMessage(chatId, message) {
 
   const { retailValue, askingPrice } = parseInventoryPrices(message);
 
-  // One settings read for this whole flow (first pass AND retry pass share it),
-  // started now so it overlaps the Telegram call.
+  // One settings read for this whole flow (first pass AND retry pass share it). It also tells
+  // us whether the bot is paused.
   const keySessionPromise = createKeySession();
   let scrapedResults;
   try {
-    await sendMessage(chatId, `🔍 Processing ${parsed.length} product(s) for inventory deal… please wait.`);
+    // PAUSE GATE: once the session is ready, before the "Processing..." message and before any
+    // fetch. Returning here skips the Excel build too (the function ends; finally still flushes).
     const keySession = await keySessionPromise;
+    if (keySession.paused) {
+      await pausedNotice(chatId, sendMessage);
+      return;
+    }
+
+    await sendMessage(chatId, `🔍 Processing ${parsed.length} product(s) for inventory deal… please wait.`);
 
     // First pass: scrape all products in parallel
     scrapedResults = await Promise.all(

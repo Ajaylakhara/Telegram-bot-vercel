@@ -15,7 +15,8 @@
 //
 // callback_data (all far below Telegram's 64-byte limit):
 //   st:m  main menu     st:ks  key submenu     st:k:auto|1|2|3  choose key
-//   st:f:1|0  failover ON|OFF                  st:x  close
+//   st:f:1|0  failover ON|OFF                  st:a:1|0  admin alerts ON|OFF
+//   st:p:1|0  pause the bot ON|OFF             st:x  close
 
 const { isAdmin, parseAdminIds } = require("./alerts");
 const {
@@ -29,6 +30,7 @@ const {
 } = require("./scraperKeys");
 const { getSettingsStrict, createFirestoreStore } = require("./settingsStore");
 
+const KEY_SLOTS = ["1", "2", "3"];
 const MSG_OUTDATED = "Menu outdated, send /settings";
 const MSG_READ_FAILED = "Couldn't read settings, try again";
 const MSG_SAVE_FAILED = "Couldn't save the setting, try again";
@@ -53,6 +55,10 @@ function parseCallback(data) {
   if (m) return { action: "key", value: m[1] };
   m = /^st:f:([01])$/.exec(data);
   if (m) return { action: "failover", value: m[1] === "1" };
+  m = /^st:a:([01])$/.exec(data);
+  if (m) return { action: "alerts", value: m[1] === "1" };
+  m = /^st:p:([01])$/.exec(data);
+  if (m) return { action: "pause", value: m[1] === "1" };
   return null;
 }
 
@@ -87,18 +93,72 @@ function scraperKeyLine(settings, configured, now) {
   return pinned === nowText ? pinned : `${pinned} (now ${nowText})`;
 }
 
+/**
+ * Warnings about a setup that cannot work. PURE: settings + configured keys + clock in, a list
+ * out. A warning exists ONLY when failover is OFF and a key is PINNED (not Auto) and that key
+ * is either not configured, marked exhausted, or marked invalid. With failover ON the flow
+ * moves to another key, and Auto never pins, so neither can strand the bot on a dead key.
+ *
+ * Each item: { kind: "not-configured"|"exhausted"|"invalid", id, text, toast }.
+ * `text` is for the menus, `toast` (under 200 characters) for the answer after pinning.
+ */
+function keyWarnings(settings, configured, now = Date.now()) {
+  if (!settings || settings.failover !== false) return [];
+  if (!KEY_SLOTS.includes(settings.keyMode)) return []; // "auto" (or anything unknown) is not pinned
+  const id = Number(settings.keyMode);
+  const st = slotStatus(id, configured, settings, now);
+  const fallback = "the fallback tiers will be used";
+  if (st.kind === "not-configured") {
+    return [{
+      kind: st.kind,
+      id,
+      text: `⚠️ Warning: Key ${id} is pinned but not configured (set ${KEY_ENV_NAMES[id - 1]}) and failover is OFF. No ScraperAPI call will be made and ${fallback}.`,
+      toast: `⚠️ Key ${id} is not configured and failover is OFF: no ScraperAPI call will be made, ${fallback}.`,
+    }];
+  }
+  if (st.kind === "exhausted" || st.kind === "invalid") {
+    const what = st.kind === "invalid" ? `invalid (check ${KEY_ENV_NAMES[id - 1]})` : st.text;
+    return [{
+      kind: st.kind,
+      id,
+      text: `⚠️ Warning: Key ${id} ${maskKey(st.entry.key)} is pinned and ${what}, and failover is OFF. All ScraperAPI calls will fail and ${fallback}.`,
+      toast: `⚠️ Key ${id} is ${st.kind} and failover is OFF: all ScraperAPI calls will fail, ${fallback}.`,
+    }];
+  }
+  return [];
+}
+
+/** "2026-12-17 14:05:09" from ms (UTC), or null when the time is unknown. */
+function formatUtc(ms) {
+  if (typeof ms !== "number" || !Number.isFinite(ms) || ms <= 0) return null;
+  return new Date(ms).toISOString().replace("T", " ").slice(0, 19);
+}
+
 function renderMain(settings, env = process.env, now = Date.now()) {
   const configured = loadKeys(env);
   const keyLine = scraperKeyLine(settings, configured, now);
   const on = settings.failover === true;
+  const alertsOn = settings.alertsOn !== false;
+  const paused = settings.paused === true;
+  const since = formatUtc(settings.pausedAt);
+  const warnings = keyWarnings(settings, configured, now).map((w) => w.text);
   const text = [
+    // Loud banner, first line, ONLY while paused. A hand-edited "paused" without a time still shows it.
+    ...(paused ? [`⏸️ BOT IS PAUSED ${since ? `since ${since} (UTC)` : "(since time unknown)"}`, ""] : []),
     "⚙️ Settings",
     "",
     `Scraper key: ${keyLine}`,
     `Auto-failover: ${on ? "ON" : "OFF"}`,
     "Failover only matters when a key is pinned (Auto always fails over).",
+    `Admin alerts: ${alertsOn ? "ON" : "OFF"}`,
+    'OFF mutes per-key alerts only. The "all keys exhausted" alert is always sent.',
+    `Pause bot: ${paused ? "ON" : "OFF"}`,
+    "Pausing stops all new scraping for everyone, including admins. Jobs already running finish.",
+    ...(warnings.length ? ["", ...warnings] : []),
     "",
     `Tap the failover button to turn it ${on ? "OFF" : "ON"}.`,
+    `Tap the alerts button to turn it ${alertsOn ? "OFF" : "ON"}.`,
+    `Tap the pause button to turn it ${paused ? "OFF" : "ON"}.`,
   ].join("\n");
   return {
     text,
@@ -106,6 +166,8 @@ function renderMain(settings, env = process.env, now = Date.now()) {
       inline_keyboard: [
         [{ text: `🔑 Scraper key: ${keyLine}`, callback_data: "st:ks" }],
         [{ text: `🔁 Auto-failover: ${on ? "ON" : "OFF"} (only when a key is pinned)`, callback_data: on ? "st:f:0" : "st:f:1" }],
+        [{ text: `🔔 Admin alerts: ${alertsOn ? "ON" : "OFF"}`, callback_data: alertsOn ? "st:a:0" : "st:a:1" }],
+        [{ text: `⏸️ Pause bot: ${paused ? "ON" : "OFF"}`, callback_data: paused ? "st:p:0" : "st:p:1" }],
         [{ text: "❌ Close", callback_data: "st:x" }],
       ],
     },
@@ -122,12 +184,14 @@ function renderKeys(settings, env = process.env, now = Date.now()) {
     rows.push([{ text: `${mark(settings.keyMode === String(id))}${label}`, callback_data: `st:k:${id}` }]);
   }
   rows.push([{ text: "⬅️ Back", callback_data: "st:m" }]);
+  const warnings = keyWarnings(settings, configured, now).map((w) => w.text);
   return {
     text: [
       "🔑 Scraper key",
       "",
       "Choose which ScraperAPI key the bot uses. ✓ marks the current choice.",
       "Auto uses the lowest-numbered key that is not exhausted.",
+      ...(warnings.length ? ["", ...warnings] : []),
     ].join("\n"),
     reply_markup: { inline_keyboard: rows },
   };
@@ -287,12 +351,18 @@ async function handleSettingsCallback(cq, deps) {
 
     // 4. Absolute actions. A write happens only when the value actually changes.
     let toast;
-    if (act.action === "key" || act.action === "failover") {
-      const patch = act.action === "key" ? { keyMode: act.value } : { failover: act.value };
-      const field = act.action === "key" ? "keyMode" : "failover";
+    if (["key", "failover", "alerts", "pause"].includes(act.action)) {
+      const field = { key: "keyMode", failover: "failover", alerts: "alertsOn", pause: "paused" }[act.action];
+      const t = d.now();
+      // Pause writes its pair together: ON {paused:true, pausedAt:now}, OFF {paused:false, pausedAt:null}.
+      const patch = act.action === "pause"
+        ? (act.value ? { paused: true, pausedAt: t } : { paused: false, pausedAt: null })
+        : { [field]: act.value };
+      // A write happens only when the value changes, so pressing ON while already ON keeps the
+      // original pausedAt (and writes nothing).
       if (settings[field] !== patch[field]) {
         try {
-          await d.store.saveSettings(patch, userId, d.now());
+          await d.store.saveSettings(patch, userId, t);
         } catch (e) {
           console.warn(`[settings] Save failed: ${safeMsg(e, d.env)}`);
           await answer(MSG_SAVE_FAILED, true);
@@ -300,11 +370,18 @@ async function handleSettingsCallback(cq, deps) {
         }
         settings = { ...settings, ...patch };
         toast = "Saved";
+        if (act.action === "key" || act.action === "failover") {
+          // Pinning a key that cannot work while failover is OFF, or turning failover OFF while
+          // such a key is pinned: say so right away (keyWarnings is empty when failover is ON).
+          const warn = keyWarnings(settings, loadKeys(d.env), d.now());
+          if (warn.length) toast = `Saved. ${warn[0].toast}`;
+        }
+        if (act.action === "pause") toast = act.value ? "Bot paused. Press again to resume" : "Bot resumed.";
       }
     }
 
     await answer(toast);
-    const view = act.action === "main" || act.action === "failover"
+    const view = ["main", "failover", "alerts", "pause"].includes(act.action)
       ? renderMain(settings, d.env, d.now())
       : renderKeys(settings, d.env, d.now());
     await show(chatId, msgId, view);
@@ -324,6 +401,7 @@ module.exports = {
   isSettingsCommand,
   parseCallback,
   slotStatus,
+  keyWarnings,
   renderMain,
   renderKeys,
   handleSettingsCommand,

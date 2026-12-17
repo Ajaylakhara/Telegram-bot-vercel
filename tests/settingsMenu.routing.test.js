@@ -124,7 +124,7 @@ test("/settings: an admin with NO saved mode gets the menu (not 'Please use /sta
   assert.ok(app.touched.includes("botSettings"));
   assert.equal(app.w.stats.reads, 1);
   assert.equal(app.w.stats.writes, 0);
-  assert.ok(sent()[0].extra.reply_markup.inline_keyboard.length === 3);
+  assert.ok(sent()[0].extra.reply_markup.inline_keyboard.length === 5, "key, failover, alerts, pause, close (alerts row: Step 6; pause row: Step 7)");
   assert.ok(!("parse_mode" in sent()[0].extra));
 });
 
@@ -343,4 +343,53 @@ test("no full key in anything sent to Telegram or written to Firestore during th
   });
   const all = JSON.stringify(tgCalls) + JSON.stringify(app.w.stats.sets) + JSON.stringify(app.w.doc() || {}) + logs.join("\n");
   for (const k of sf.ALL_FAKE_KEYS) assert.ok(!all.includes(k));
+});
+
+// ---- STEP 6: the Admin alerts button through the real webhook and callbacks ----
+
+test("st:a:0 through the webhook: answered once by the menu, alertsOn written, userModes untouched; a non-admin is refused", async () => {
+  resetApp();
+  await post(press("st:a:0"));
+  assert.equal(answers().length, 1);
+  assert.equal(app.w.doc().alertsOn, false);
+  assert.deepEqual(Object.keys(app.w.stats.sets[0].data).sort(), ["alertsOn", "updatedAt", "updatedBy"]);
+  assert.ok(edits()[0].text.includes("Admin alerts: OFF"));
+  assert.equal(userModesUsed(), false);
+
+  await post(press("st:a:1", { from: 333 }));
+  assert.deepEqual(answers()[0].args.slice(1), ["Admins only.", true]);
+  assert.equal(app.w.doc().alertsOn, false, "unchanged by the non-admin");
+});
+
+// ---- STEP 7: the Pause button through the real webhook and callbacks ----
+
+test("st:p:1 through the webhook: answered once (toast), paused + pausedAt written together, banner shown, userModes untouched; repeat keeps pausedAt; non-admin refused", async () => {
+  resetApp();
+  await post(press("st:p:1"));
+  assert.equal(answers().length, 1, "one answer per callback");
+  assert.deepEqual(answers()[0].args.slice(1), ["Bot paused. Press again to resume", false]); // a toast, not a modal alert
+  const d = app.w.doc();
+  assert.equal(d.paused, true);
+  assert.equal(typeof d.pausedAt, "number");
+  assert.deepEqual(Object.keys(app.w.stats.sets[0].data).sort(), ["paused", "pausedAt", "updatedAt", "updatedBy"]);
+  assert.ok(edits()[0].text.startsWith("⏸️ BOT IS PAUSED since "));
+  assert.equal(userModesUsed(), false);
+
+  const first = d.pausedAt;
+  tgCalls.length = 0;
+  const writesBefore = app.w.stats.writes;
+  await post(press("st:p:1"));
+  assert.equal(app.w.stats.writes, writesBefore, "pressing ON again writes nothing");
+  assert.equal(app.w.doc().pausedAt, first, "pausedAt is not overwritten");
+
+  tgCalls.length = 0;
+  await post(press("st:p:0", { from: 333 }));
+  assert.deepEqual(answers()[0].args.slice(1), ["Admins only.", true]);
+  assert.equal(app.w.doc().paused, true, "unchanged by the non-admin");
+
+  tgCalls.length = 0;
+  await post(press("st:p:0"));
+  assert.equal(app.w.doc().paused, false);
+  assert.equal(app.w.doc().pausedAt, null);
+  assert.ok(!edits()[0].text.includes("BOT IS PAUSED"));
 });

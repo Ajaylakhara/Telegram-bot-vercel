@@ -85,13 +85,15 @@ test("saveSettings leaves marks, alerts and every other field alone", async () =
   assert.deepEqual(d.tiers, { direct: false });
 });
 
+// CHANGED IN STEP 6: alertsOn (boolean) is now an allowed field, so it moved out of this refusal list
+// and into the accepted tests below. Still refused: paused, tiers, keys, lastTestAt and the rest.
 test("saveSettings refuses anything else: other fields, bad values, bad user ids, empty patches", async () => {
   const w = makeWritableDb();
   const s = store.createFirestoreStore(w.db);
   const bad = [
-    [{ paused: true }, 1], [{ alertsOn: false }, 1], [{ keys: { "1": { exhaustedAt: null } } }, 1], [{ tiers: {} }, 1],
+    [{ paused: true }, 1], [{ paused: false }, 1], [{ lastTestAt: 5 }, 1], [{ alertsOn: "no" }, 1], [{ alertsOn: 0 }, 1], [{ alertsOn: null }, 1], [{ alertsOn: undefined }, 1], [{ keys: { "1": { exhaustedAt: null } } }, 1], [{ tiers: {} }, 1],
     [{ lastAlertAt: 1 }, 1], [{ updatedBy: 5 }, 1], [{ keyMode: "4" }, 1], [{ keyMode: 1 }, 1], [{ failover: "yes" }, 1],
-    [{ keyMode: "2", paused: true }, 1], [{}, 1], [null, 1], ["x", 1], [{ keyMode: "2" }, "111"], [{ keyMode: "2" }, NaN], [{ keyMode: "2" }, undefined],
+    [{ keyMode: "2", paused: true }, 1], [{ alertsOn: false, paused: true }, 1], [{ alertsOn: false, tiers: { direct: false } }, 1], [{ alertsOn: false, keys: {} }, 1], [{}, 1], [null, 1], ["x", 1], [{ keyMode: "2" }, "111"], [{ keyMode: "2" }, NaN], [{ keyMode: "2" }, undefined],
   ];
   for (const [patch, user] of bad) await assert.rejects(() => s.saveSettings(patch, user, 1), Error, JSON.stringify(patch));
   assert.equal(w.stats.writes, 0);

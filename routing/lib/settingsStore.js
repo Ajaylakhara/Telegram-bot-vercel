@@ -37,6 +37,7 @@ function defaultSettings() {
     keyMode: "auto",
     failover: true,
     paused: false,
+    pausedAt: null,
     alertsOn: true,
     tiers,
     keys,
@@ -78,6 +79,7 @@ function normalizeSettings(raw) {
 
   out.failover = bool(raw.failover, out.failover);
   out.paused = bool(raw.paused, out.paused);
+  out.pausedAt = toMillis(raw.pausedAt); // when the bot was paused (ms); null when unknown or not paused
   out.alertsOn = bool(raw.alertsOn, out.alertsOn);
 
   if (isPlainObject(raw.tiers)) {
@@ -189,8 +191,11 @@ async function getSettingsStrict(opts = {}) {
  *   markFailure(id, code, now)      key `id` got HTTP `code` ("403" exhausted / "401" invalid)
  *   clearMark(id, now)              a marked key worked again: clear the mark, set lastOkAt
  *   claimAlert(field, now, every)   true when this caller won the right to send the alert
- *   saveSettings(patch, userId, now) the /settings menu: ONLY keyMode and/or failover, plus
- *                                   updatedBy and updatedAt. Never marks, never anything else.
+ *   saveSettings(patch, userId, now) the /settings menu: ONLY keyMode, failover, alertsOn and the
+ *                                   pause pair, plus updatedBy and updatedAt. paused/pausedAt are
+ *                                   accepted only together: {paused:true, pausedAt:<ms>} or
+ *                                   {paused:false, pausedAt:null}. Never marks, never anything else
+ *                                   (not tiers, keys, lastTestAt or the alert timestamps).
  */
 function createFirestoreStore(dbOrGetter = defaultDb) {
   const getDb = typeof dbOrGetter === "function" ? dbOrGetter : () => dbOrGetter;
@@ -226,9 +231,20 @@ function createFirestoreStore(dbOrGetter = defaultDb) {
       for (const [k, v] of Object.entries(patch)) {
         if (k === "keyMode" && KEY_MODES.includes(v)) out.keyMode = v;
         else if (k === "failover" && typeof v === "boolean") out.failover = v;
+        else if (k === "alertsOn" && typeof v === "boolean") out.alertsOn = v;
+        else if (k === "paused" && typeof v === "boolean") out.paused = v;
+        else if (k === "pausedAt" && (v === null || (typeof v === "number" && Number.isFinite(v) && v > 0))) out.pausedAt = v;
         else throw new Error(`setting not allowed from the menu: ${k}`);
       }
       if (!Object.keys(out).length) throw new Error("empty settings patch");
+      // paused and pausedAt travel together, and only in these two shapes, so the document can
+      // never say "paused" without a time, or carry an old time after resuming:
+      //   ON  -> { paused: true,  pausedAt: <ms> }      OFF -> { paused: false, pausedAt: null }
+      if ("paused" in out || "pausedAt" in out) {
+        const okOn = out.paused === true && typeof out.pausedAt === "number";
+        const okOff = out.paused === false && out.pausedAt === null;
+        if (!okOn && !okOff) throw new Error("paused and pausedAt must be written together");
+      }
       if (typeof userId !== "number" || !Number.isFinite(userId)) throw new Error("invalid updatedBy");
       const { ref } = docRef();
       await ref.set({ ...out, updatedBy: userId, updatedAt: now }, { merge: true });
