@@ -1,7 +1,9 @@
 const ExcelJS = require("exceljs");
 const { parseMultiProduct } = require("./parser");
 const { scrapeProduct, sleep } = require("./scraper");
+const { createKeySession, flushKeySession } = require("./scraperKeys");
 const { sendMessage, sendDocument } = require("./telegram");
+const { pausedNotice } = require("./pauseGate");
 
 /**
  * True when the message should be treated as a wholesale/inventory deal
@@ -136,39 +138,56 @@ async function handleInventoryMessage(chatId, message) {
 
   const { retailValue, askingPrice } = parseInventoryPrices(message);
 
-  await sendMessage(chatId, `🔍 Processing ${parsed.length} product(s) for inventory deal… please wait.`);
-
-  // First pass: scrape all products in parallel
-  const scrapedResults = await Promise.all(
-    parsed.map((p) => scrapeProduct(p.url).then((info) => ({ ...p, ...info })))
-  );
-
-  // Retry pass: re-scrape any product that came back with no data, so a
-  // single blocked request doesn't leave a permanent gap in the sheet.
-  const INVENTORY_MAX_RETRIES = 2;
-  const inventoryStartedAt = Date.now();
-  for (let attempt = 1; attempt <= INVENTORY_MAX_RETRIES; attempt++) {
-    // Stay inside the 60 s function limit: skip extra passes once ~25 s are used,
-    // so the Excel file is still built and sent.
-    if (Date.now() - inventoryStartedAt > 25000) break;
-    const failedIndices = scrapedResults
-      .map((r, i) => (!r.name || r.name === "" ? i : -1))
-      .filter((i) => i >= 0);
-    if (failedIndices.length === 0) break;
-
-    console.log(`[inventory] Retry ${attempt}/${INVENTORY_MAX_RETRIES}: re-scraping ${failedIndices.length} product(s) with no data...`);
-    await sleep(500);
-
-    for (const idx of failedIndices) {
-      const retryInfo = await scrapeProduct(scrapedResults[idx].url);
-      if (retryInfo.name) scrapedResults[idx].name = retryInfo.name;
-      if (retryInfo.brand) scrapedResults[idx].brand = retryInfo.brand;
-      if (retryInfo.image) scrapedResults[idx].image = retryInfo.image;
-      if (retryInfo.upc) scrapedResults[idx].upc = retryInfo.upc;
-      if (retryInfo.asin) scrapedResults[idx].asin = retryInfo.asin;
-      if (retryInfo.scrapedPrice !== null) scrapedResults[idx].scrapedPrice = retryInfo.scrapedPrice;
-      if (failedIndices.length > 1) await sleep(500);
+  // One settings read for this whole flow (first pass AND retry pass share it). It also tells
+  // us whether the bot is paused.
+  const keySessionPromise = createKeySession();
+  let scrapedResults;
+  try {
+    // PAUSE GATE: once the session is ready, before the "Processing..." message and before any
+    // fetch. Returning here skips the Excel build too (the function ends; finally still flushes).
+    const keySession = await keySessionPromise;
+    if (keySession.paused) {
+      await pausedNotice(chatId, sendMessage);
+      return;
     }
+
+    await sendMessage(chatId, `🔍 Processing ${parsed.length} product(s) for inventory deal… please wait.`);
+
+    // First pass: scrape all products in parallel
+    scrapedResults = await Promise.all(
+      parsed.map((p) => scrapeProduct(p.url, 0, null, keySession).then((info) => ({ ...p, ...info })))
+    );
+
+    // Retry pass: re-scrape any product that came back with no data, so a
+    // single blocked request doesn't leave a permanent gap in the sheet.
+    const INVENTORY_MAX_RETRIES = 2;
+    const inventoryStartedAt = Date.now();
+    for (let attempt = 1; attempt <= INVENTORY_MAX_RETRIES; attempt++) {
+      // Stay inside the 60 s function limit: skip extra passes once ~25 s are used,
+      // so the Excel file is still built and sent.
+      if (Date.now() - inventoryStartedAt > 25000) break;
+      const failedIndices = scrapedResults
+        .map((r, i) => (!r.name || r.name === "" ? i : -1))
+        .filter((i) => i >= 0);
+      if (failedIndices.length === 0) break;
+
+      console.log(`[inventory] Retry ${attempt}/${INVENTORY_MAX_RETRIES}: re-scraping ${failedIndices.length} product(s) with no data...`);
+      await sleep(500);
+
+      for (const idx of failedIndices) {
+        const retryInfo = await scrapeProduct(scrapedResults[idx].url, 0, null, keySession);
+        if (retryInfo.name) scrapedResults[idx].name = retryInfo.name;
+        if (retryInfo.brand) scrapedResults[idx].brand = retryInfo.brand;
+        if (retryInfo.image) scrapedResults[idx].image = retryInfo.image;
+        if (retryInfo.upc) scrapedResults[idx].upc = retryInfo.upc;
+        if (retryInfo.asin) scrapedResults[idx].asin = retryInfo.asin;
+        if (retryInfo.scrapedPrice !== null) scrapedResults[idx].scrapedPrice = retryInfo.scrapedPrice;
+        if (failedIndices.length > 1) await sleep(500);
+      }
+    }
+  } finally {
+    // Scraping is done: wait for the key session's background writes and alerts (never throws).
+    await flushKeySession(keySessionPromise);
   }
 
   // Build row data with extended values

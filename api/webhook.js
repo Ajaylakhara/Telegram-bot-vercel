@@ -3,6 +3,9 @@ const { sendMessage } = require("../routing/lib/telegram");
 const { squareImage, sendSquarePhoto } = require("../routing/lib/image");
 const { parseMultiProduct } = require("../routing/lib/parser");
 const { scrapeProduct, sleep } = require("../routing/lib/scraper");
+const { createKeySession, flushKeySession } = require("../routing/lib/scraperKeys");
+const { isSettingsCommand, handleSettingsCommand } = require("../routing/lib/settingsMenu");
+const { pausedNotice } = require("../routing/lib/pauseGate");
 const { MODE_FIELDS, formatCaption } = require("../routing/lib/format");
 const { isInventoryMessage, handleInventoryMessage } = require("../routing/lib/inventory");
 const { handleCallbackQuery, MODE_SELECT_KEYBOARD } = require("../routing/lib/callbacks");
@@ -66,7 +69,16 @@ async function sendProductReply(chatId, mode, product, fields) {
 }
 
 async function standardProductFlow(chatId, mode, products, fields) {
+  // One settings read for this whole flow (it also tells us whether the bot is paused).
+  const keySessionPromise = createKeySession();
   try {
+    // PAUSE GATE: once the session is ready, before the "Scraping..." message and before any fetch.
+    const keySession = await keySessionPromise;
+    if (keySession.paused) {
+      await pausedNotice(chatId, sendMessage);
+      return;
+    }
+
     const acknowledgement = await sendMessage(
       chatId,
       `🔍 Scraping ${products.length} product(s)… please wait.`
@@ -76,7 +88,7 @@ async function standardProductFlow(chatId, mode, products, fields) {
     }
 
     const scrapedResults = await Promise.all(
-      products.map((p) => scrapeProduct(p.url).then((info) => ({ ...p, ...info })))
+      products.map((p) => scrapeProduct(p.url, 0, null, keySession).then((info) => ({ ...p, ...info })))
     );
 
     await prepareSquareImages(scrapedResults, fields);
@@ -93,6 +105,9 @@ async function standardProductFlow(chatId, mode, products, fields) {
     if (!result.ok) {
       console.error("[handler] Could not send product-processing failure notice:", result.description);
     }
+  } finally {
+    // Waits for the key session's background writes and alerts (never throws).
+    await flushKeySession(keySessionPromise);
   }
 }
 
@@ -111,13 +126,23 @@ async function standardProductFlow(chatId, mode, products, fields) {
  * @param {string[]}      fields          - Enabled field keys from Firestore
  */
 async function mailPreviewFlow(chatId, parsedProducts, fields) {
+  // One settings read for this whole flow (it also tells us whether the bot is paused).
+  const keySessionPromise = createKeySession();
   try {
+    // PAUSE GATE: once the session is ready, before the "Scraping..." message and before any fetch.
+    // Nothing is written to mailPending while paused.
+    const keySession = await keySessionPromise;
+    if (keySession.paused) {
+      await pausedNotice(chatId, sendMessage);
+      return;
+    }
+
     await sendMessage(chatId, `\uD83D\uDD0D Scraping ${parsedProducts.length} product(s)\u2026 please wait.`);
 
     // Scrape all products in parallel
     const results = await Promise.all(
       parsedProducts.map(async (p) => {
-        const info = await scrapeProduct(p.url);
+        const info = await scrapeProduct(p.url, 0, null, keySession);
         return { ...p, ...info, _ok: !!info.name };
       })
     );
@@ -203,6 +228,9 @@ async function mailPreviewFlow(chatId, parsedProducts, fields) {
   } catch (err) {
     console.error("[MAIL_PREVIEW] error:", err.message);
     await sendMessage(chatId, "\u274C Something went wrong while scraping. Please try again.").catch(() => {});
+  } finally {
+    // Waits for the key session's background writes and alerts (never throws).
+    await flushKeySession(keySessionPromise);
   }
 }
 
@@ -341,6 +369,14 @@ module.exports = async (req, res) => {
     const message = body.message?.text;
     const chatId = body.message?.chat?.id;
     if (!message || !chatId) return res.status(200).send("OK");
+
+    // ----- /settings (admin menu) -----
+    // Before the mode guard on purpose: an admin with no saved mode must be able to open it,
+    // and it never reads or writes userModes. Private chats and admins only (checked inside).
+    if (isSettingsCommand(message)) {
+      await handleSettingsCommand(body.message);
+      return res.status(200).send("OK");
+    }
 
     // ----- Load saved mode + fields -----
     const modeDoc = await db.collection("userModes").doc(String(chatId)).get();

@@ -8,6 +8,7 @@ const {
 const { MODE_FIELDS, FIELD_LABELS, buildFieldKeyboard } = require("./format");
 const { createMailchimpDraftFlow } = require("./mailchimpFlow");
 const { handleSiteCallback } = require("./website");
+const { handleSettingsCallback } = require("./settingsMenu");
 const { waitUntil } = require("@vercel/functions");
 
 const MODE_SELECT_KEYBOARD = {
@@ -28,6 +29,14 @@ async function handleCallbackQuery(body) {
   const chatId = cq.message?.chat?.id;
   const msgId = cq.message?.message_id;
   const data = cq.data; // e.g. "mail", "field:upc", "change_mode", "fields_done", "toggle_all"
+
+  // /settings buttons ("st:..."). Handled FIRST: Telegram allows one answer per callback and
+  // the settings menu answers with its own text (or alert), so the generic answer below must
+  // not run for these. The admin check on cq.from.id happens inside, on every press.
+  if (typeof data === "string" && data.startsWith("st:")) {
+    await handleSettingsCallback(cq);
+    return;
+  }
 
   await answerCallbackQuery(cq.id);
   if (!chatId || typeof data !== "string") return;

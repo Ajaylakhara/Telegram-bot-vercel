@@ -1,10 +1,12 @@
 const fetch = require("node-fetch");
 const cheerio = require("cheerio");
+const { redactKeys, classifyStatus, createLegacyKeySession } = require("./scraperKeys");
 
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
 // node-fetch error messages contain the full request URL; never log the API key.
-const redactKey = (msg) => String(msg || "").replace(/api_key=[^&\s"')]+/gi, "api_key=***");
+// Masks `api_key=...` and also any literal configured key value.
+const redactKey = (msg) => redactKeys(msg);
 
 // Total time one product may spend in scrapeProduct (all attempts together).
 // The Vercel function limit is 60 s and products are scraped in parallel, so each
@@ -174,18 +176,23 @@ async function resolveShortUrl(url) {
 
 // ---------- ScraperAPI Structured Amazon Product API ----------
 // Zero CAPTCHAs, returns clean JSON directly.
-async function scrapeAmazonStructured(asin, timeoutMs = 20000) {
-  const apiKey = (process.env.SCRAPER_API_KEY || "").trim();
-  if (!apiKey || !asin) return null;
+// Returns { product, status, error }: `product` is the parsed result or null; `status` is
+// the HTTP status when a response arrived (null if none); `error` is a redacted message
+// when the request threw. Nothing acts on `status` yet (that comes in a later step).
+async function scrapeAmazonStructured(asin, timeoutMs = 20000, apiKey = "") {
+  apiKey = String(apiKey || "").trim();
+  if (!apiKey || !asin) return { product: null, status: null, error: null };
+  let status = null;
   try {
     const url = `https://api.scraperapi.com/structured/amazon/product?api_key=${apiKey}&asin=${asin}&country_code=us`;
     console.log(`[scrape] Fetching structured Amazon data for ASIN: ${asin}`);
     const res = await fetch(url, {
       signal: AbortSignal.timeout ? AbortSignal.timeout(timeoutMs) : undefined,
     });
+    status = res.status;
     if (!res.ok) {
       console.log(`[scrape] Structured Amazon API HTTP ${res.status}`);
-      return null;
+      return { product: null, status, error: null };
     }
     const data = await res.json();
     if (data && data.name) {
@@ -232,12 +239,14 @@ async function scrapeAmazonStructured(asin, timeoutMs = 20000) {
         if (!isNaN(p) && p > 0 && p <= 5000) scrapedPrice = p;
       }
 
-      return { name: data.name.trim(), brand, image, upc, asin, scrapedPrice };
+      return { product: { name: data.name.trim(), brand, image, upc, asin, scrapedPrice }, status, error: null };
     }
   } catch (e) {
-    console.log(`[scrape] Structured Amazon API error: ${redactKey(e.message)}`);
+    const error = redactKey(e.message);
+    console.log(`[scrape] Structured Amazon API error: ${error}`);
+    return { product: null, status, error };
   }
-  return null;
+  return { product: null, status, error: null };
 }
 
 // ---------- UPC lookup by name (last-resort fallback) ----------
@@ -313,13 +322,21 @@ async function lookupByAsin(asin) {
  * Scrapes a single product URL (Amazon or Walmart) and returns:
  * { name, brand, image, upc, asin, scrapedPrice, error }
  */
-async function scrapeProduct(url, retryCount = 0, ctx = null) {
+async function scrapeProduct(url, retryCount = 0, ctx = null, keySession = null) {
   const result = { name: "", brand: "", image: "", upc: "", asin: "", scrapedPrice: null, error: null };
   const MAX_RETRIES = 2;
 
-  // ctx is shared by every retry of ONE product: a single overall deadline, and a
-  // flag so the (credit-costing) structured Amazon call is only made once.
-  if (!ctx) ctx = { deadline: Date.now() + SCRAPE_BUDGET_MS, structuredTried: false };
+  // ctx is shared by every retry of ONE product: a single overall deadline, a
+  // flag so the (credit-costing) structured Amazon call is only made once, and the
+  // key session (no session given = the legacy single SCRAPER_API_KEY, as before).
+  if (!ctx) {
+    ctx = {
+      deadline: Date.now() + SCRAPE_BUDGET_MS,
+      structuredTried: false,
+      switches: 0, // key switches this product has made (max 1)
+      keySession: keySession || createLegacyKeySession(),
+    };
+  }
   const left = () => ctx.deadline - Date.now();
   // Never let a single request outlive the remaining budget (but allow a short minimum).
   const cap = (ms) => Math.max(1500, Math.min(ms, left()));
@@ -345,13 +362,46 @@ async function scrapeProduct(url, retryCount = 0, ctx = null) {
     const earlyAsin = extractAsin(normalizedUrl) || extractAsin(url);
     if (earlyAsin) result.asin = earlyAsin;
 
-    const SCRAPER_API_KEY = (process.env.SCRAPER_API_KEY || "").trim();
+    // The key this product uses. It changes only when ScraperAPI rejects it (403/401) and
+    // the key session knows another usable key (at most once per product, see below).
+    let activeKey = ctx.keySession.current();
+    let SCRAPER_API_KEY = activeKey ? activeKey.key : "";
+
+    // Tells the key session how a ScraperAPI call went. The session marks the key on 403
+    // (exhausted) or 401 (invalid) and ignores everything else (429, 5xx, timeouts).
+    // Returns true when this product was moved to another key: the caller then repeats
+    // that same call once on the new key. Never repeats on the same key.
+    const noteScraperStatus = (status) => {
+      if (!activeKey) return false;
+      const session = ctx.keySession;
+      if (status >= 200 && status < 300) {
+        if (typeof session.reportSuccess === "function") session.reportSuccess(activeKey.id);
+        return false;
+      }
+      const kind = classifyStatus(status);
+      if ((kind === "exhausted" || kind === "invalid") && typeof session.reportFailure === "function") {
+        const next = session.reportFailure(activeKey.id, status, ctx);
+        // Respect the product's overall time budget: a repeat needs a little time left.
+        if (next && left() > 2000) {
+          activeKey = next;
+          SCRAPER_API_KEY = next.key;
+          return true;
+        }
+      }
+      return false;
+    };
 
     // 4. Amazon fast-path: ScraperAPI's structured Amazon Product API
     if (isAmazon && result.asin) {
       if (SCRAPER_API_KEY && !ctx.structuredTried) {
         ctx.structuredTried = true; // retries must not spend another credit on the same call
-        const structured = await scrapeAmazonStructured(result.asin, cap(20000));
+        let structuredResult = await scrapeAmazonStructured(result.asin, cap(20000), SCRAPER_API_KEY);
+        if (noteScraperStatus(structuredResult.status)) {
+          // Rejected (403/401) and another key is usable: repeat this same call once on it.
+          structuredResult = await scrapeAmazonStructured(result.asin, cap(20000), SCRAPER_API_KEY);
+          noteScraperStatus(structuredResult.status);
+        }
+        const structured = structuredResult.product;
         if (structured && structured.name) {
           result.name = structured.name;
           result.brand = structured.brand;
@@ -421,16 +471,27 @@ async function scrapeProduct(url, retryCount = 0, ctx = null) {
     let html = "";
 
     if (SCRAPER_API_KEY) {
-      const scraperUrl =
-        `https://api.scraperapi.com/?api_key=${SCRAPER_API_KEY}` +
-        `&url=${encodeURIComponent(fetchUrl)}`;
-      console.log(`[scrape] Using ScraperAPI for: ${fetchUrl}`);
-      try {
-        pageRes = await fetch(scraperUrl, {
-          signal: AbortSignal.timeout ? AbortSignal.timeout(cap(30000)) : undefined,
-        });
-      } catch (e) {
-        console.warn(`[scrape] ScraperAPI error: ${e.message}`);
+      // Reads SCRAPER_API_KEY at call time, so a repeat after a key switch uses the new key.
+      const fetchViaScraperApi = async () => {
+        const scraperUrl =
+          `https://api.scraperapi.com/?api_key=${SCRAPER_API_KEY}` +
+          `&url=${encodeURIComponent(fetchUrl)}`;
+        console.log(`[scrape] Using ScraperAPI for: ${fetchUrl}`);
+        try {
+          return await fetch(scraperUrl, {
+            signal: AbortSignal.timeout ? AbortSignal.timeout(cap(30000)) : undefined,
+          });
+        } catch (e) {
+          console.warn(`[scrape] ScraperAPI error: ${redactKey(e.message)}`);
+          return null;
+        }
+      };
+
+      pageRes = await fetchViaScraperApi();
+      if (pageRes && noteScraperStatus(pageRes.status)) {
+        // Rejected (403/401) and another key is usable: repeat this same call once on it.
+        pageRes = await fetchViaScraperApi();
+        if (pageRes) noteScraperStatus(pageRes.status);
       }
 
       if (pageRes && pageRes.status === 403) {
@@ -982,4 +1043,4 @@ async function scrapeProduct(url, retryCount = 0, ctx = null) {
   return result;
 }
 
-module.exports = { scrapeProduct, sleep, hostOf, isAmazonHost, isWalmartHost, titleMatchesName };
+module.exports = { scrapeProduct, scrapeAmazonStructured, sleep, hostOf, isAmazonHost, isWalmartHost, titleMatchesName };
