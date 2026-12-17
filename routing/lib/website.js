@@ -16,6 +16,7 @@ const { db } = require("./firebase");
 const { sendMessage, sendPhoto, sendPhotoBuffer, editMessageText, editMessageReplyMarkup } = require("./telegram");
 const { squareImage, sendSquarePhoto } = require("./image");
 const { scrapeProduct, sleep } = require("./scraper");
+const { createKeySession, flushKeySession } = require("./scraperKeys");
 const { MODE_FIELDS, formatCaption } = require("./format");
 
 // ---------------------------------------------------------------------------
@@ -711,13 +712,16 @@ async function handleSiteCallback(chatId, msgId, data) {
  * @param {string[]}      fields          - Enabled field keys for website mode
  */
 async function websitePreviewFlow(chatId, parsedProducts, fields) {
+  // One settings read for this whole flow, started now so it overlaps the Telegram call.
+  const keySessionPromise = createKeySession();
   try {
     await sendMessage(chatId, `\uD83D\uDD0D Scraping ${parsedProducts.length} product(s)\u2026 please wait.`);
 
     // 1. Scrape all products in parallel
+    const keySession = await keySessionPromise;
     const results = await Promise.all(
       parsedProducts.map(async (p) => {
-        const info = await scrapeProduct(p.url);
+        const info = await scrapeProduct(p.url, 0, null, keySession);
         return { ...p, ...info, _ok: !!(info.name || info.upc) };
       })
     );
@@ -774,6 +778,9 @@ async function websitePreviewFlow(chatId, parsedProducts, fields) {
   } catch (err) {
     console.error("[WEBSITE_PREVIEW] error:", err.message);
     await sendMessage(chatId, "\u274C Something went wrong. Please try again.").catch(() => {});
+  } finally {
+    // Waits for the key session's background writes and alerts (never throws).
+    await flushKeySession(keySessionPromise);
   }
 }
 

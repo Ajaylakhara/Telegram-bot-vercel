@@ -1,0 +1,331 @@
+"use strict";
+// The /settings menu (Step 5): scraper key (Auto / 1 / 2 / 3), auto-failover ON/OFF, Close.
+//
+// Rules this file enforces:
+//   * Only ADMIN_USER_IDS may use it. The check runs on EVERY command and EVERY button press,
+//     against the id of the person who pressed (callback_query.from.id), never the chat.
+//   * The menu is rendered from a STRICT fresh read of botSettings/global. If that read fails
+//     or times out nothing is shown and nothing is written (the fail-open getSettings used by
+//     scrapes is deliberately NOT used here).
+//   * Writes: keyMode, failover, updatedBy, updatedAt only, through the store (merge set).
+//     Never marks, never userModes.
+//   * Every button action is ABSOLUTE ("set failover to 0"), never a toggle, so a stale or
+//     double-pressed button cannot flip the setting back.
+//   * Plain text everywhere (no parse_mode). Keys appear only as "…" + last 4 characters.
+//
+// callback_data (all far below Telegram's 64-byte limit):
+//   st:m  main menu     st:ks  key submenu     st:k:auto|1|2|3  choose key
+//   st:f:1|0  failover ON|OFF                  st:x  close
+
+const { isAdmin, parseAdminIds } = require("./alerts");
+const {
+  KEY_ENV_NAMES,
+  EXHAUSTED_TTL_MS,
+  loadKeys,
+  maskKey,
+  isExhausted,
+  resolveKey,
+  redactKeys,
+} = require("./scraperKeys");
+const { getSettingsStrict, createFirestoreStore } = require("./settingsStore");
+
+const MSG_OUTDATED = "Menu outdated, send /settings";
+const MSG_READ_FAILED = "Couldn't read settings, try again";
+const MSG_SAVE_FAILED = "Couldn't save the setting, try again";
+const MSG_GROUP = "Open /settings in a private chat with me.";
+
+// ---------------------------------------------------------------------------------------
+// Command + callback data
+// ---------------------------------------------------------------------------------------
+
+/** "/settings", "/settings@MyBot", optionally followed by words. Not "/settingsfoo". */
+function isSettingsCommand(text) {
+  return typeof text === "string" && /^\/settings(@\w+)?(\s|$)/i.test(text.trim());
+}
+
+/** Exact matches only. Anything else (old buttons, hand-made data) returns null. */
+function parseCallback(data) {
+  if (typeof data !== "string") return null;
+  if (data === "st:m") return { action: "main" };
+  if (data === "st:ks") return { action: "keys" };
+  if (data === "st:x") return { action: "close" };
+  let m = /^st:k:(auto|1|2|3)$/.exec(data);
+  if (m) return { action: "key", value: m[1] };
+  m = /^st:f:([01])$/.exec(data);
+  if (m) return { action: "failover", value: m[1] === "1" };
+  return null;
+}
+
+// ---------------------------------------------------------------------------------------
+// Rendering (pure: settings + configured keys + clock in, text + keyboard out)
+// ---------------------------------------------------------------------------------------
+
+/** What one slot looks like right now. */
+function slotStatus(id, configured, settings, now) {
+  const entry = configured.find((k) => k.id === id);
+  if (!entry) return { kind: "not-configured", text: "not configured", entry: null };
+  if (isExhausted(settings, id, now)) {
+    const mark = (settings.keys && settings.keys[String(id)]) || {};
+    if (mark.lastError === "401") return { kind: "invalid", text: "invalid, check env var", entry };
+    const left = EXHAUSTED_TTL_MS - (now - mark.exhaustedAt);
+    const hours = Math.max(1, Math.ceil(left / 3600000));
+    return { kind: "exhausted", text: `exhausted (${hours}h left)`, entry };
+  }
+  return { kind: "ok", text: "ok", entry };
+}
+
+/** "Auto (now Key 1)" / "Key 2" / "Key 2 (now Key 1)" / "Auto (now none, using fallback tiers)". */
+function scraperKeyLine(settings, configured, now) {
+  const { entry, reason } = resolveKey(configured, settings, now);
+  const nowText = entry
+    ? `Key ${entry.id}`
+    : reason === "no-keys-configured"
+      ? "none, no key configured"
+      : "none, using fallback tiers";
+  if (settings.keyMode === "auto") return `Auto (now ${nowText})`;
+  const pinned = `Key ${settings.keyMode}`;
+  return pinned === nowText ? pinned : `${pinned} (now ${nowText})`;
+}
+
+function renderMain(settings, env = process.env, now = Date.now()) {
+  const configured = loadKeys(env);
+  const keyLine = scraperKeyLine(settings, configured, now);
+  const on = settings.failover === true;
+  const text = [
+    "⚙️ Settings",
+    "",
+    `Scraper key: ${keyLine}`,
+    `Auto-failover: ${on ? "ON" : "OFF"}`,
+    "Failover only matters when a key is pinned (Auto always fails over).",
+    "",
+    `Tap the failover button to turn it ${on ? "OFF" : "ON"}.`,
+  ].join("\n");
+  return {
+    text,
+    reply_markup: {
+      inline_keyboard: [
+        [{ text: `🔑 Scraper key: ${keyLine}`, callback_data: "st:ks" }],
+        [{ text: `🔁 Auto-failover: ${on ? "ON" : "OFF"} (only when a key is pinned)`, callback_data: on ? "st:f:0" : "st:f:1" }],
+        [{ text: "❌ Close", callback_data: "st:x" }],
+      ],
+    },
+  };
+}
+
+function renderKeys(settings, env = process.env, now = Date.now()) {
+  const configured = loadKeys(env);
+  const mark = (selected) => (selected ? "✓ " : "");
+  const rows = [[{ text: `${mark(settings.keyMode === "auto")}Auto`, callback_data: "st:k:auto" }]];
+  for (const id of [1, 2, 3]) {
+    const st = slotStatus(id, configured, settings, now);
+    const label = st.entry ? `${id} ${maskKey(st.entry.key)} ${st.text}` : `${id} ${st.text}`;
+    rows.push([{ text: `${mark(settings.keyMode === String(id))}${label}`, callback_data: `st:k:${id}` }]);
+  }
+  rows.push([{ text: "⬅️ Back", callback_data: "st:m" }]);
+  return {
+    text: [
+      "🔑 Scraper key",
+      "",
+      "Choose which ScraperAPI key the bot uses. ✓ marks the current choice.",
+      "Auto uses the lowest-numbered key that is not exhausted.",
+    ].join("\n"),
+    reply_markup: { inline_keyboard: rows },
+  };
+}
+
+// ---------------------------------------------------------------------------------------
+// Dependencies (injectable for tests; the real ones are only loaded when needed)
+// ---------------------------------------------------------------------------------------
+
+function lazyTelegram() {
+  const t = () => require("./telegram"); // reads BOT_TOKEN (and .env) only when first used
+  return {
+    sendMessage: (...a) => t().sendMessage(...a),
+    editMessageText: (...a) => t().editMessageText(...a),
+    answerCallbackQuery: (...a) => t().answerCallbackQuery(...a),
+  };
+}
+
+function resolveDeps(d = {}) {
+  return {
+    env: d.env || process.env,
+    now: typeof d.now === "function" ? d.now : Date.now,
+    readSettings: d.readSettings || (() => getSettingsStrict()),
+    store: d.store || createFirestoreStore(),
+    tg: d.tg || lazyTelegram(),
+  };
+}
+
+// Redacts with the keys of the env this menu runs with (the default would use process.env).
+const safeMsg = (e, env) => redactKeys(String((e && e.message) || e), loadKeys(env).map((k) => k.key));
+
+// ---------------------------------------------------------------------------------------
+// /settings command
+// ---------------------------------------------------------------------------------------
+
+function refusalText(userId, env) {
+  const noAdmins = parseAdminIds(env).length === 0;
+  const idLine = userId !== undefined && userId !== null ? `Your Telegram user ID: ${userId}` : null;
+  const lines = noAdmins
+    ? ["⛔ /settings is switched off: no admins are configured (ADMIN_USER_IDS is empty).", idLine, "To become an admin, add your user ID to ADMIN_USER_IDS in Vercel."]
+    : ["⛔ /settings is for admins only.", idLine, "If you should have access, ask the bot owner to add your user ID to ADMIN_USER_IDS."];
+  return lines.filter(Boolean).join("\n");
+}
+
+/**
+ * Handles a "/settings" message. Never throws. Reads userModes? No: it never touches it.
+ * @param {object} message  Telegram message ({ chat: {id, type}, from: {id} })
+ */
+async function handleSettingsCommand(message, deps) {
+  const d = resolveDeps(deps);
+  const chatId = message && message.chat && message.chat.id;
+  if (chatId === undefined || chatId === null) return;
+  try {
+    // 1. Private chats only (nothing about admins is revealed in a group).
+    if (message.chat.type !== "private") {
+      await d.tg.sendMessage(chatId, MSG_GROUP);
+      return;
+    }
+    // 2. Admins only.
+    const userId = message.from && message.from.id;
+    if (!isAdmin(userId, d.env)) {
+      await d.tg.sendMessage(chatId, refusalText(userId, d.env));
+      return;
+    }
+    // 3. Strict read: no read, no menu.
+    let settings;
+    try {
+      settings = await d.readSettings();
+    } catch (e) {
+      console.warn(`[settings] Strict read failed: ${safeMsg(e, d.env)}`);
+      await d.tg.sendMessage(chatId, MSG_READ_FAILED);
+      return;
+    }
+    const view = renderMain(settings, d.env, d.now());
+    await d.tg.sendMessage(chatId, view.text, { reply_markup: view.reply_markup });
+  } catch (e) {
+    console.error(`[settings] /settings failed: ${safeMsg(e, d.env)}`);
+  }
+}
+
+// ---------------------------------------------------------------------------------------
+// Button presses
+// ---------------------------------------------------------------------------------------
+
+/**
+ * Handles one "st:" callback query. Answers it EXACTLY once (Telegram allows one answer), so
+ * the generic answer in handleCallbackQuery must not run for these. Never throws.
+ */
+async function handleSettingsCallback(cq, deps) {
+  const d = resolveDeps(deps);
+  let answered = false;
+  const answer = async (text, alert = false) => {
+    if (answered) return;
+    answered = true;
+    try {
+      await d.tg.answerCallbackQuery(cq.id, text, alert);
+    } catch (e) {
+      console.warn(`[settings] answerCallbackQuery failed: ${safeMsg(e, d.env)}`);
+    }
+  };
+
+  // Edit the menu in place. "message is not modified" (a press that changed nothing) is not an
+  // error. Any other failure re-sends the menu as a new message.
+  const show = async (chatId, msgId, view, { resend = true } = {}) => {
+    let res;
+    try {
+      res = await d.tg.editMessageText(chatId, msgId, view.text, { reply_markup: view.reply_markup });
+    } catch (e) {
+      res = { ok: false, description: safeMsg(e, d.env) }; // treated like any other failed edit
+    }
+    if (res && res.ok) return;
+    if (res && /not modified/i.test(res.description || "")) return;
+    if (resend) await d.tg.sendMessage(chatId, view.text, { reply_markup: view.reply_markup });
+  };
+
+  try {
+    // 1. Admin check on the PERSON who pressed, on every press, before anything else.
+    const userId = cq.from && cq.from.id;
+    if (!isAdmin(userId, d.env)) {
+      const none = parseAdminIds(d.env).length === 0;
+      await answer(none ? "No admins configured (ADMIN_USER_IDS is empty)." : "Admins only.", true);
+      return;
+    }
+
+    // 2. Known, current data only.
+    const chatId = cq.message && cq.message.chat && cq.message.chat.id;
+    const msgId = cq.message && cq.message.message_id;
+    const act = parseCallback(cq.data);
+    if (!act || chatId === undefined || chatId === null || !msgId) {
+      await answer(MSG_OUTDATED, true);
+      return;
+    }
+
+    if (act.action === "close") {
+      await answer();
+      await show(chatId, msgId, { text: "Settings closed", reply_markup: { inline_keyboard: [] } }, { resend: false });
+      return;
+    }
+
+    // A key that is not configured can never be selected: refuse before reading or writing.
+    if (act.action === "key" && act.value !== "auto") {
+      if (!loadKeys(d.env).some((k) => String(k.id) === act.value)) {
+        await answer(`Key ${act.value} is not configured: set ${KEY_ENV_NAMES[Number(act.value) - 1]} in Vercel`, true);
+        return;
+      }
+    }
+
+    // 3. Strict fresh read. Failure: say so, write nothing, leave the menu as it is.
+    let settings;
+    try {
+      settings = await d.readSettings();
+    } catch (e) {
+      console.warn(`[settings] Strict read failed: ${safeMsg(e, d.env)}`);
+      await answer(MSG_READ_FAILED, true);
+      return;
+    }
+
+    // 4. Absolute actions. A write happens only when the value actually changes.
+    let toast;
+    if (act.action === "key" || act.action === "failover") {
+      const patch = act.action === "key" ? { keyMode: act.value } : { failover: act.value };
+      const field = act.action === "key" ? "keyMode" : "failover";
+      if (settings[field] !== patch[field]) {
+        try {
+          await d.store.saveSettings(patch, userId, d.now());
+        } catch (e) {
+          console.warn(`[settings] Save failed: ${safeMsg(e, d.env)}`);
+          await answer(MSG_SAVE_FAILED, true);
+          return;
+        }
+        settings = { ...settings, ...patch };
+        toast = "Saved";
+      }
+    }
+
+    await answer(toast);
+    const view = act.action === "main" || act.action === "failover"
+      ? renderMain(settings, d.env, d.now())
+      : renderKeys(settings, d.env, d.now());
+    await show(chatId, msgId, view);
+  } catch (e) {
+    console.error(`[settings] callback failed: ${safeMsg(e, d.env)}`);
+    await answer("Something went wrong, try again", true);
+  } finally {
+    await answer(); // no-op unless nothing answered yet: the button spinner must always stop
+  }
+}
+
+module.exports = {
+  MSG_OUTDATED,
+  MSG_READ_FAILED,
+  MSG_SAVE_FAILED,
+  MSG_GROUP,
+  isSettingsCommand,
+  parseCallback,
+  slotStatus,
+  renderMain,
+  renderKeys,
+  handleSettingsCommand,
+  handleSettingsCallback,
+};

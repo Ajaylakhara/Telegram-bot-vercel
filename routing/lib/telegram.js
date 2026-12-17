@@ -89,12 +89,24 @@ async function sendDocument(chatId, buffer, filename, contentType) {
   }
 }
 
-async function answerCallbackQuery(callbackQueryId) {
+/**
+ * Answers a callback query (Telegram accepts ONE answer per query).
+ * answerCallbackQuery(id)              -> just stops the button spinner (all older calls)
+ * answerCallbackQuery(id, "text")      -> small toast at the top of the chat
+ * answerCallbackQuery(id, "text", true)-> modal alert the user must dismiss
+ * `text` is sent as plain text (no parse_mode exists for this method); Telegram caps it at 200 chars.
+ */
+async function answerCallbackQuery(callbackQueryId, text, showAlert = false) {
+  const payload = { callback_query_id: callbackQueryId };
+  if (typeof text === "string" && text) {
+    payload.text = text.slice(0, 200);
+    if (showAlert === true) payload.show_alert = true;
+  }
   try {
     await telegramFetch("answerCallbackQuery", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ callback_query_id: callbackQueryId }),
+      body: JSON.stringify(payload),
     });
   } catch (e) {
     console.error("answerCallbackQuery error:", e);
