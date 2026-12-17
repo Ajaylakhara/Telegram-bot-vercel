@@ -18,6 +18,7 @@
    - [Flow 4: Automated Mailchimp Campaign Draft Pipeline](#flow-4-automated-mailchimp-campaign-draft-pipeline)
    - [Flow 5: Wholesale Liquidation & Excel Generator](#flow-5-wholesale-liquidation--excel-generator)
    - [Flow 6: Publish to Website](#flow-6-publish-to-website)
+   - [Flow 7: `/settings` (admin menu)](#flow-7-settings-admin-menu)
 4. [Scraping Engine & Fallback Cascade](#-scraping-engine--fallback-cascade)
 5. [Image Processing Engine (Sharp)](#-image-processing-engine-sharp)
 6. [Database Schema (Firestore)](#-database-schema-firestore)
@@ -368,6 +369,97 @@ sequenceDiagram
 
 ---
 
+### Flow 7: `/settings` (admin menu)
+
+Admins open an inline-keyboard menu with `/settings` **in a private chat with the bot**. It controls which ScraperAPI key the bot uses, auto-failover, admin alerts, a pause switch and a key test. The menu lives in [routing/lib/settingsMenu.js](routing/lib/settingsMenu.js); its state is the single Firestore document `botSettings/global` (see [Database Schema](#-database-schema-firestore)).
+
+**Who and where**
+- Only users listed in `ADMIN_USER_IDS` (numeric Telegram **user** IDs). The check runs on the sender's user ID for `/settings` and again on **every button press**. Empty or unset `ADMIN_USER_IDS` means nobody is an admin (fails closed).
+- The admin's private chat must **also** be in `ALLOWED_CHAT_IDS`, because the allow-list runs before everything else, `/settings` included. (In a private chat the chat ID equals the user ID; that is a Telegram Bot API property, not something this repo checks.)
+- A non-admin gets "⛔ /settings is for admins only." plus their own numeric ID. With `ADMIN_USER_IDS` empty the reply says `/settings` is switched off. In a group the bot only answers "Open /settings in a private chat with me."
+- Routing: `/settings` is handled after the allow-list and the duplicate check but **before** the mode guard, so an admin with no saved mode can open it. It never reads or writes `userModes`.
+
+**The main menu** (as rendered by the code; the first line `⏸️ BOT IS PAUSED since <UTC time> (UTC)` is added above it only while the bot is paused):
+
+```
+⚙️ Settings
+
+Scraper key: Auto (now Key 1)
+Auto-failover: ON
+Failover only matters when a key is pinned (Auto always fails over).
+Admin alerts: ON
+OFF mutes per-key alerts only. The "all keys exhausted" alert is always sent.
+Pause bot: OFF
+Pausing stops all new scraping for everyone, including admins. Jobs already running finish.
+
+Tap the failover button to turn it OFF.
+Tap the alerts button to turn it OFF.
+Tap the pause button to turn it ON.
+
+[ 🔑 Scraper key: Auto (now Key 1) ]
+[ 🔁 Auto-failover: ON (only when a key is pinned) ]
+[ 🔔 Admin alerts: ON ]
+[ ⏸️ Pause bot: OFF ]
+[ 🧪 Test scraper ]
+[ ❌ Close ]
+```
+
+| Button | callback_data | What it does |
+|:---|:---|:---|
+| 🔑 Scraper key | `st:ks`, then `st:k:auto` / `st:k:1` / `st:k:2` / `st:k:3` | Opens the key list (Auto, Key 1–3 with the masked tail `…xxxx` and a status: ok, `exhausted (Nh left)`, `invalid, check env var` or `not configured`). A key that is not configured cannot be selected. A warning appears when failover is OFF and the pinned key is exhausted, invalid or not configured. |
+| 🔁 Auto-failover | `st:f:1` / `st:f:0` | Matters only when a key is pinned; Auto always fails over. |
+| 🔔 Admin alerts | `st:a:1` / `st:a:0` | OFF mutes the per-key alert only. The "all keys exhausted or invalid" alert is always sent. |
+| ⏸️ Pause bot | `st:p:1` / `st:p:0` | See *Pause* below. |
+| 🧪 Test scraper | `st:test` | See *Test scraper* below. |
+| ❌ Close | `st:x` | Replaces the menu with "Settings closed". |
+
+**How the buttons behave**
+- Every button sets an **absolute** value ("set failover to OFF"), never a toggle, so a stale or double-tapped button cannot flip the setting back. Nothing is written when the value does not change.
+- Each press does a **strict** read of `botSettings/global` (3 s timeout). If it fails the admin sees "Couldn't read settings, try again" and nothing is written; the menu never falls back to defaults. The scrape flows use a different, fail-open read (see [Scraping Engine](#-scraping-engine--fallback-cascade)).
+- Each callback is answered exactly once. An old button, or data the code does not know, answers "Menu outdated, send /settings". Everything is plain text (no `parse_mode`) and keys appear only as `…` plus their last 4 characters.
+
+**Pause**
+- ON writes `paused: true` and `pausedAt` together; OFF writes `paused: false` and `pausedAt: null`. Pressing ON when it is already ON writes nothing and keeps the original `pausedAt`.
+- While paused, every **new** scrape flow stops before it sends "Scraping…" and before any ScraperAPI, UPCItemDB or direct fetch: standard (LinkedIn), mail preview, website preview and inventory (Excel) messages. The chat gets "⏸️ The bot is paused by an admin. Please try again later." instead, **at most once per 60 s per chat**.
+- It applies to everyone, **admins included**. Flows that already started finish.
+- Not paused-gated: `/start`, `/settings`, and all buttons (`mc_confirm`, `mc_cancel`, `site_confirm`, `site_cancel`, mode and field buttons), plus the "Please use /start" reply.
+- A paused flow writes nothing to Firestore (no `mailPending` / `sitePending`) and raises no "all keys exhausted" alert. It reuses the single settings read the flow already makes, so pausing adds no extra Firestore read per flow.
+- If the settings read fails, the flow **fails open** (treated as not paused).
+
+**Test scraper**
+- Sends one plain request per configured key, **in parallel**, each with a 15 s timeout: `GET https://api.scraperapi.com/?api_key=<key>&url=https://www.example.com` (only `api_key` and `url`; never the structured Amazon endpoint or `/account`). The target URL is the constant `TEST_TARGET_URL` in [routing/lib/scraperTest.js](routing/lib/scraperTest.js).
+- **Global 60 s cooldown**, race-safe: a Firestore transaction (`claimTest`) on `lastTestAt`, the only code that writes that field. Inside the cooldown the press is refused with an alert "Test ran X s ago. Try again in Y s." and nothing runs. With no key configured the press says so and does **not** use up the cooldown. If the cooldown check itself fails (Firestore down) nothing runs.
+- The press is answered at once with "Testing..."; the work runs in `waitUntil` and then edits the menu message with one line per key plus a Back button (`st:m`). Failure inside the background work edits the message to "Test failed, try again".
+- Result lines (status mapping uses the same `classifyStatus` as the scraper): `Key 1 …a1b2: OK` (HTTP 200 or 404), `exhausted (403)`, `invalid (401)`, `rate limited (429)`, `error (HTTP n)` for any other status, `error or timeout` for a timeout or network error.
+- **Report only**: it writes no marks, clears no marks, sends no alerts and touches no usage. A key marked exhausted can therefore show OK here and stay marked until its mark expires or the key works in a real scrape.
+- It works while the bot is paused and ignores the `tiers` field.
+- Credits: the result message says the test may use up to about 1 credit per key that answered. **This is not confirmed by the ScraperAPI docs**: they state 1 credit for a "normal (flat)" request and that only 200 and 404 responses are charged, but do not say whether `example.com` counts as a normal request.
+
+```mermaid
+sequenceDiagram
+    autonumber
+    participant A as Admin
+    participant SM as settingsMenu.js
+    participant FS as Firestore botSettings/global
+    participant SA as ScraperAPI
+
+    A->>SM: taps 🧪 Test scraper (st:test)
+    SM->>SM: admin check, known data, at least one key configured
+    SM->>FS: transaction claimTest: write lastTestAt only if 60 s have passed
+    alt inside the cooldown
+        SM->>A: alert "Test ran X s ago. Try again in Y s."
+    else claimed
+        SM->>A: toast "Testing..."
+        SM->>SA: one request per key, in parallel (15 s timeout each)
+        SA-->>SM: status codes
+        SM->>A: edit the menu message: one line per key + Back
+    end
+```
+
+> Verified by the automated test suite (`npm test`, with fake Firestore, Telegram and fetch). Nothing in this README about the settings feature was exercised against live Telegram, Firestore or ScraperAPI by the author of this section.
+
+---
+
 ## 🔍 Scraping Engine & Fallback Cascade
 
 Implemented in [routing/lib/scraper.js](routing/lib/scraper.js), the scraper applies the fallback cascade below (ScraperAPI provides the proxy rotation):
@@ -391,11 +483,38 @@ flowchart LR
 ### Key Scraper Capabilities:
 - **Amazon CDN URL Cleaning**: Uses regular expressions to strip dynamic resizing tokens (e.g., `._AC_SX679_`) from Amazon image URLs, retrieving full-resolution source photography.
 - **Shortlink Resolution**: Follows redirects on `a.co` and `amzn.to` links while auto-correcting OCR/transcription typos (e.g., `a.co/d/d` → `a.co/d/0`).
-- **Quota Limit Handling**: If the structured API fails, or ScraperAPI returns 403 (quota exhausted), the scraper falls back to the UPCItemDB ASIN lookup, then to a direct fetch (mobile user agent for Amazon), then to DOM parsing.
+- **Quota Limit Handling**: If ScraperAPI returns 403 (credits exhausted) or 401 (invalid key), the key is marked and the same call is repeated **once** on another usable key when failover allows (see [Key selection and failover](#key-selection-failover-and-admin-alerts)). If the structured API still fails, or no usable key is left, the scraper falls back to the UPCItemDB ASIN lookup, then to a direct fetch (mobile user agent for Amazon), then to DOM parsing.
 - **Retail price extraction** (`scrapedPrice`): structured API, then JSON-LD offers, Walmart `__NEXT_DATA__`, Amazon price selectors, meta tags, and finally a `$xx.xx` regex scan of the buy box. Amazon prices above $5,000 are ignored.
 - **Result shape**: `{ name, brand, image, upc, asin, scrapedPrice, error }`.
-- **Time budget**: one product gets 38 s in total across all retries. The Amazon structured call (which costs credits) runs only once, and there is no retry on 401/403.
+- **Time budget**: one product gets 38 s in total across all retries. The Amazon structured call (which costs credits) runs only once per product, and the generic "blocked page" retry never fires on 401/403. The only repeat after a 401/403 is the single switch to another key described below, and it is skipped when the product has almost no time left.
 - **Accurate hosts and UPCs**: only `amazon.com`, `a.co`, `amzn.to` and `walmart.com` links are accepted (parser) and recognised (scraper). A Walmart `sku` is never used as a UPC. A UPC found by product-name search is accepted only if the result's title shares at least 60% of the product's words; otherwise the UPC stays empty ("N/A").
+
+### Key selection, failover and admin alerts
+
+Up to three ScraperAPI keys can be configured: `SCRAPER_API_KEY` (Key 1), `SCRAPER_API_KEY_2` (Key 2), `SCRAPER_API_KEY_3` (Key 3). The logic lives in [routing/lib/scraperKeys.js](routing/lib/scraperKeys.js), the stored state in `botSettings/global` ([routing/lib/settingsStore.js](routing/lib/settingsStore.js)).
+
+- **One decision per flow.** Every scrape flow (standard, mail preview, website preview, inventory) creates one *key session*: a single read of `botSettings/global` (1.5 s timeout, **fail-open**: on any error the defaults are used), then the key is resolved once and shared by all products of that flow. A settings change applies from the next flow. The "Scraping…" message waits for that read.
+- **Which key** (`keyMode` and `failover` from `/settings`; a key is *usable* when it is configured and has no exhausted mark younger than 6 h):
+
+  | Mode | Behaviour |
+  |:---|:---|
+  | **Auto** (default) | The lowest-numbered usable key. Auto always fails over; the failover setting is ignored. |
+  | **Pinned**, failover ON | The pinned key if usable, otherwise the lowest *other* usable key. |
+  | **Pinned**, failover OFF | Always the pinned key, even if it carries an exhausted mark. If the pinned key is not configured: no ScraperAPI call at all. |
+  | No usable key | ScraperAPI is skipped and the fallback tiers run (UPCItemDB, direct fetch). |
+
+- **What each HTTP status means for the key** (`classifyStatus`):
+  - **403** = credits exhausted for the month. The key gets an exhausted mark (`exhaustedAt`, `lastError: "403"`).
+  - **401** = invalid key. The key is marked too (`lastError: "401"`; the menu shows it as invalid, "check env var").
+  - **429** = too many simultaneous requests. It is a concurrency limit, **not quota**: it never marks a key, never switches and never alerts. The same holds for 5xx, timeouts and network errors.
+- **Marks last 6 hours** (`EXHAUSTED_TTL_MS`). After that Auto tries the key again. A marked key that later answers 2xx has its mark cleared (`lastOkAt` is set). A fresh mark is never rewritten, so repeated 403s do not extend it. Both 403 and 401 marks use the same 6 h expiry.
+- **Failover.** After a 403/401 the flow moves to the lowest usable other key (when failover applies). Each product repeats the rejected call **once** on the new key, never on the same key twice; other products of the flow go straight to the new key. With failover OFF and a pinned key the call is not repeated.
+- **Admin alerts** go to the private chat of every ID in `ADMIN_USER_IDS` (plain text, masked keys only):
+  - a per-key alert ("Key N …xxxx exhausted / invalid, switched to Key M …yyyy"), at most **once per hour**, muted by *Admin alerts: OFF*;
+  - a critical alert ("All ScraperAPI keys are exhausted or invalid, using fallback tiers"), at most **once per hour**, **never muted**.
+
+  The hourly limit is enforced across Vercel instances by a Firestore transaction on `lastAlertAt` / `lastCriticalAlertAt`. An admin who never started the bot cannot be messaged; that is logged and ignored. With `ADMIN_USER_IDS` empty no alert is sent.
+- **Never blocks a scrape.** Marks and alerts run in the background and are awaited in the flow's `finally`; a failure there is logged (with keys redacted) and swallowed. No log line, alert, menu or stored document contains a full key.
 
 ---
 
@@ -421,6 +540,28 @@ Implemented in [routing/lib/image.js](routing/lib/image.js):
 | `userModes` | `String(chat_id)` | `mode: String`<br/>`fields: Object`<br/>`pendingMode: String`<br/>`pendingFields: Object` | Persists operator preferences for active mode (mail, linkedin, website) and enabled fields. |
 | `mailPending` | `String(chat_id)` | `products: Array`<br/>`fields: Array`<br/>`processing: Boolean`<br/>`processingAt: Number`<br/>`createdAt: Number` | Staged product dataset waiting for Mailchimp confirmation. Locked with Firestore transactions. |
 | `sitePending` | `String(chat_id)` | `products: Array`<br/>`categoryId: Number\|null`<br/>`categories: Array`<br/>`processing: Boolean`<br/>`processingAt: Number`<br/>`createdAt: Number` | Staged product dataset waiting for Website publish confirmation. Same transaction-lock pattern as `mailPending`. |
+| `botSettings` | `global` (the only document) | `keyMode: "auto"\|"1"\|"2"\|"3"`<br/>`failover: Boolean`<br/>`paused: Boolean`<br/>`pausedAt: Number\|null`<br/>`alertsOn: Boolean`<br/>`keys: { "1"\|"2"\|"3": { exhaustedAt: Number\|null, lastError: "403"\|"401"\|null, lastOkAt: Number\|null } }`<br/>`lastAlertAt`, `lastCriticalAlertAt`, `lastTestAt: Number\|null`<br/>`updatedBy`, `updatedAt` | Admin settings and key state (see below). Timestamps are milliseconds. **Never contains a key value.** |
+
+**`botSettings/global` in detail**
+
+| Field | Default (document missing) | Written by |
+|:---|:---|:---|
+| `keyMode` | `"auto"` | `/settings` → 🔑 Scraper key |
+| `failover` | `true` | `/settings` → 🔁 Auto-failover |
+| `alertsOn` | `true` | `/settings` → 🔔 Admin alerts |
+| `paused`, `pausedAt` | `false`, `null` | `/settings` → ⏸️ Pause bot, always as a pair: `{paused:true, pausedAt:<ms>}` or `{paused:false, pausedAt:null}` |
+| `keys.N.exhaustedAt`, `keys.N.lastError` | `null` | the scrape flows, on a ScraperAPI 403 (`"403"`) or 401 (`"401"`); a mark counts for 6 h |
+| `keys.N.lastOkAt` | `null` | the scrape flows, when a marked key works again (the mark is cleared at the same time) |
+| `lastAlertAt`, `lastCriticalAlertAt` | `null` | a transaction that claims the hourly alert slot |
+| `lastTestAt` | `null` | a transaction (`claimTest`) for the Test scraper cooldown; no other code writes it |
+| `updatedBy`, `updatedAt` | `null` | `/settings` presses that change a value (the admin's user ID and the time) |
+
+- **Reads:** each scrape flow reads the document once (1.5 s timeout, fail-open: on any error the defaults apply). Every `/settings` button except Close and Test scraper reads it strictly (3 s timeout; on failure nothing is shown or written). Test scraper reads nothing: its only Firestore access is the cooldown transaction.
+- **Writes** are always merge-sets (or transactions), never `update()`, so a missing document is created on the first write. The menu's `saveSettings` accepts only `keyMode`, `failover`, `alertsOn` and the pause pair; it cannot write marks, the alert or test timestamps, `tiers` or any key.
+- **Never any key value:** the schema has no field for one; keys exist only in environment variables and appear elsewhere as `…` plus the last 4 characters.
+- **Deleting the document restores every default** (Auto, failover ON, alerts ON, not paused, no marks, no cooldown). It also forgets all exhausted marks. The next write from `/settings` or a scrape creates it again.
+- **A stuck pause:** if nobody can open `/settings`, open `botSettings/global` in the Firestore console and set `paused` to `false` (and `pausedAt` to `null` for tidiness; the banner and the gate look at `paused` only). The next scrape flow picks it up; there is no cache.
+- **`tiers`:** the code defines a `tiers` object (`structured`, `upcitemdb`, `scraperPage`, `direct`) in the defaults and copies it into each key session, but **nothing enforces it and no menu button writes it** (see [Known Issues](#-known-issues--open-work)). Do not expect a `tiers` field to exist in the stored document.
 
 ---
 
@@ -429,10 +570,11 @@ Implemented in [routing/lib/image.js](routing/lib/image.js):
 ```
 Telegram-bot-vercel/
 ├── api/
-│   └── webhook.js             # Vercel entrypoint: Webhook validation, deduplication, router
+│   └── webhook.js             # Vercel entrypoint: Webhook validation, allow-list, deduplication, router (/start, /settings, buttons, scrape flows)
 ├── routing/
 │   ├── lib/
-│   │   ├── callbacks.js       # Inline keyboard callback router (mode, fields, mailchimp, website)
+│   │   ├── alerts.js          # ADMIN_USER_IDS parsing (fails closed), isAdmin(), sendToAdmins() for key alerts
+│   │   ├── callbacks.js       # Inline keyboard callback router (mode, fields, mailchimp, website; st: buttons go to settingsMenu.js first)
 │   │   ├── env.js             # Local environment variable loader fallback
 │   │   ├── firebase.js        # Firebase Admin SDK & Firestore database client
 │   │   ├── format.js          # Channel-specific message formatting (Mail, LinkedIn, Website)
@@ -442,13 +584,19 @@ Telegram-bot-vercel/
 │   │   ├── mailchimpFlow.js   # 2-step preview and draft generation orchestrator
 │   │   ├── mailchimpTemplate.js# Product card HTML generator & master template injector
 │   │   ├── parser.js          # Extraction of URLs, prices, quantities, dates from text
+│   │   ├── pauseGate.js       # Pause notice text + in-memory 60 s per-chat throttle (no Firestore, no dependencies)
 │   │   ├── scraper.js         # 5-tier multi-source e-commerce scraping engine
+│   │   ├── scraperKeys.js     # ScraperAPI keys: loading, masking/redaction, status classification, key resolution, per-flow key session (marks, failover, alerts)
+│   │   ├── scraperTest.js     # /settings → Test scraper: one plain request per key, status mapping, results text (report only)
+│   │   ├── settingsMenu.js    # /settings command + st: buttons: rendering, admin checks, absolute actions, pause, test
+│   │   ├── settingsStore.js   # botSettings/global: defaults, fail-open and strict reads, saveSettings, marks, claimAlert, claimTest
 │   │   ├── telegram.js        # Telegram Bot API wrapper (messages, photos, documents)
 │   │   └── website.js         # Publish-to-Website flow (Flow 6) — categories + publish
 │   └── templates/
 │       ├── master.html        # Responsive Master HTML Email Template for Mailchimp
 │       ├── master.css         # Master email stylesheet
 │       └── master.js          # Template asset helper
+├── tests/                     # node:test suite (npm test): fake Firestore/Telegram/fetch helpers + tests for key sessions, failover, alerts, settings menu, pause and test scraper
 ├── scripts/
 │   └── setup-webhook.js       # CLI: verify bot token, show webhook status, register webhook (--force)
 ├── public/
@@ -468,7 +616,9 @@ Telegram-bot-vercel/
 | `FIREBASE_PROJECT_ID` | **Yes** | Google Cloud / Firebase project identifier. |
 | `FIREBASE_CLIENT_EMAIL` | **Yes** | Firebase service account client email address. |
 | `FIREBASE_PRIVATE_KEY` | **Yes** | Firebase service account private key (with `\n` line breaks). |
-| `SCRAPER_API_KEY` | **Yes** | ScraperAPI key for proxy rotation and structured product data. |
+| `SCRAPER_API_KEY` | **Yes** | ScraperAPI key for proxy rotation and structured product data. This is **Key 1**. |
+| `SCRAPER_API_KEY_2`, `SCRAPER_API_KEY_3` | Optional | Extra ScraperAPI keys (**Key 2** and **Key 3**) for failover when one runs out of credits; managed from `/settings`. Empty values are ignored. If only `SCRAPER_API_KEY_2` is set it is still used. They are not shown by the health check. |
+| `ADMIN_USER_IDS` | Optional (needed for `/settings` and alerts) | Comma-separated **numeric Telegram user IDs** of the admins, e.g. `123456789,987654321`. Entries that are not 1–15 digits are dropped silently. **Empty or unset = nobody is an admin (fails closed).** The admin's private chat must also be listed in `ALLOWED_CHAT_IDS`, otherwise the bot ignores their messages, `/settings` included. Alerts are sent to each admin's private chat, so each admin must have started the bot. |
 | `MAILCHIMP_API_KEY` | Optional | Mailchimp API v3 key (e.g. `md5hash-us11`). Required for Mail mode. |
 | `MAILCHIMP_MASTER_CAMPAIGN_ID` | Optional | ID of the campaign to clone for audience and tracking settings. |
 | `MAILCHIMP_TEST_EMAILS` | Optional | Comma-separated email addresses to receive draft test broadcasts. |
@@ -492,6 +642,8 @@ git clone https://github.com/Ajaylakhara/Telegram-bot-vercel.git
 cd Telegram-bot-vercel
 npm install
 # create .env with BOT_TOKEN, FIREBASE_*, SCRAPER_API_KEY, ALLOWED_CHAT_IDS, ... (see the table above)
+# optional: SCRAPER_API_KEY_2, SCRAPER_API_KEY_3, ADMIN_USER_IDS for the /settings menu
+npm test                            # node --test tests/*.test.js (no network, no real keys)
 ```
 
 ### 2. Local webhook testing (optional)
@@ -517,6 +669,7 @@ curl -F "url=https://<subdomain>.ngrok-free.app/api/webhook" \
    ```
 4. **Health check:** a plain GET on `https://your-app.vercel.app/api/webhook` returns a JSON report (`status: "healthy"`, env flags, `firebase: "ready"`). The root page only shows "Bot is running".
 5. Send `/start` to the bot, pick a mode, press ✔️ Done, then send product links.
+6. Optional: set `ADMIN_USER_IDS`, then send `/settings` in a private chat with the bot (see [Flow 7](#flow-7-settings-admin-menu)).
 
 ---
 
@@ -640,6 +793,17 @@ Test cases: short title (one message with photo + caption), long title/URL (phot
   - `.gitignore` ignores every `*.json` except three named files; new JSON files will not be committed.
   - `setup-webhook.js` hard-codes `telegram-product-bot-ecru.vercel.app` as the default URL (override with `WEBHOOK_URL`).
   - `master.html` has no rows for FOB / MOQ / Condition.
+**Settings feature (`/settings`, key failover, pause, test)**
+- **Callback queries without a `message` skip the allow-list check** (pre-existing). In `api/webhook.js` the chat ID is read from `callback_query.message.chat.id`; when a callback has no `message` the ID is undefined and the `ALLOWED_CHAT_IDS` check is skipped. What the code then does: `st:` buttons still require the sender to be an admin and answer "Menu outdated" because there is no message to edit; every other button gets the generic answer and returns because there is no chat ID. Whether Telegram ever sends such a callback to this bot was not verified.
+- **The pause notice throttle is per instance.** The "paused" notice (once per 60 s per chat) is remembered in a plain in-memory map in `pauseGate.js` (capped at 500 chats). A cold start or a second Vercel instance forgets it, so a chat can occasionally get a second notice inside 60 s. The pause itself is stored in Firestore and is not affected.
+- **Usage and tiers are not implemented.** There is no per-key usage counter or "usage" menu. `botSettings/global` has a `tiers` default and each key session carries it, but no code reads it to switch scraping tiers on or off and no menu button writes it.
+- **Pause takes effect for the next flow only.** Flows already running finish. A settings read failure counts as not paused (fail-open).
+- **Test scraper credit cost is unconfirmed.** The ScraperAPI docs say a "normal (flat)" request costs 1 credit and only 200/404 responses are charged, but they do not say whether the test target (`https://www.example.com`) counts as normal. The docs also do not document what `/account` returns for a bad key, which is why the test does not use it.
+- **Marks are not cleared by the test.** A key marked exhausted for 6 h can show OK in the test and stay skipped by Auto until the mark expires, the key succeeds in a real scrape, the mark is edited in Firestore, or the document is deleted.
+- **Alerts reach only admins who started the bot.** `sendToAdmins` logs and ignores a failed delivery.
+- **The health check does not report `SCRAPER_API_KEY_2`, `SCRAPER_API_KEY_3` or `ADMIN_USER_IDS`.**
+- **Code comment out of date:** the header of `routing/lib/scraperKeys.js` still says `paused` is "NOT enforced". It is enforced in the four scrape flows (`standardProductFlow`, `mailPreviewFlow`, `websitePreviewFlow`, `handleInventoryMessage`); only `tiers` is not. (README-only task: the comment was left unchanged.)
+- **Not exercised live.** All of the above is covered by `npm test` against fakes; behaviour against real Telegram, Firestore and ScraperAPI is not verified by this document.
 - **Legacy Firestore guard (optional):** a saved empty `fields.website` array `[]` is truthy and is kept as "no fields". A length guard would override users who deliberately deselected everything, so it was left out on purpose.
 
 ---
@@ -652,7 +816,10 @@ Test cases: short title (one message with photo + caption), long title/URL (phot
 | Every update returns 401 | `TELEGRAM_WEBHOOK_SECRET` is set but the webhook was registered without it. Run `node scripts/setup-webhook.js --force`. |
 | Duplicate messages | Telegram retries slow webhooks. The bot answers 200 immediately (`waitUntil`) and dedups through `processedUpdates`; if it still happens, check Firestore in the health check. |
 | UPC shows "N/A" | Amazon often omits UPCs. The scraper tries the structured API, JSON-LD, then UPCItemDB (ASIN, then name search with a 60% title-match guard). "N/A" is intentional when nothing trustworthy is found. |
-| Walmart returns no data | Anti-bot blocking. Requests go through ScraperAPI and the bot reads `__NEXT_DATA__`; check ScraperAPI quota (403 means exhausted). |
+| Walmart returns no data | Anti-bot blocking. Requests go through ScraperAPI and the bot reads `__NEXT_DATA__`; check ScraperAPI quota (403 means exhausted; `/settings` → 🧪 Test scraper shows which key answers). |
 | Product photo missing in Website mode | See *Image delivery in Website mode* under Known Issues. |
 | Mailchimp button says expired | Previews expire after 30 minutes; resend the links. |
 | Some Mailchimp drafts missing | Press **✅ Create Mailchimp Draft** again; only the unfinished products are retried. |
+| `/settings` is ignored | Work through the cases in order. **No reply at all:** the chat is not in `ALLOWED_CHAT_IDS` (the allow-list runs first and strangers get no reply; the admin's *private* chat must be listed too), or the webhook is not receiving updates (see "Every update returns 401"). **"/settings is for admins only" (with your numeric ID):** add that ID to `ADMIN_USER_IDS` in Vercel and redeploy. **"/settings is switched off":** `ADMIN_USER_IDS` is empty or has no valid numeric ID. **"Open /settings in a private chat with me.":** you sent it in a group. **"Couldn't read settings, try again":** the strict settings read failed or did not answer within 3 s. The command must start the message (`/settings` or `/settings@YourBot`). Old menu buttons answer "Menu outdated, send /settings". |
+| All scrapes fall back to UPCItemDB | ScraperAPI is being skipped or failing. Check in order: (1) `/settings`: "Scraper key: … (now none, using fallback tiers)" means no usable key; the key list shows `exhausted (Nh left)`, `invalid, check env var` or `not configured` per key. (2) Credits ran out (403): marks last 6 h and Auto retries after that; add credits or a second key (`SCRAPER_API_KEY_2`). (3) Key typed wrong (401): fix the env var and redeploy. (4) A key is pinned with failover OFF and it is not configured. (5) No `SCRAPER_API_KEY*` is set. Press 🧪 Test scraper for a live status per key. To force a retry before the 6 h are over, edit `keys.N.exhaustedAt` to `null` in `botSettings/global`, or delete the document (all settings return to defaults). The Vercel log line `[keys] No ScraperAPI key in use | … (reason)` names the cause. |
+| Bot says it is paused | The reply "⏸️ The bot is paused by an admin. Please try again later." means `botSettings/global.paused` is `true`. An admin presses `/settings` → **⏸️ Pause bot: ON** (the menu starts with "⏸️ BOT IS PAUSED since …") to resume. If no admin can reach `/settings`, set `paused` to `false` in the Firestore console. It applies from the next message; `/start`, `/settings` and the buttons keep working while paused. The notice is sent at most once per minute per chat, so repeated messages may get no answer. |
