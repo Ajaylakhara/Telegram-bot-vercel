@@ -17,6 +17,7 @@
 //   st:m  main menu     st:ks  key submenu     st:k:auto|1|2|3  choose key
 //   st:f:1|0  failover ON|OFF                  st:a:1|0  admin alerts ON|OFF
 //   st:p:1|0  pause the bot ON|OFF             st:x  close
+//   st:test   test every configured key once (report only, 60 s cooldown, see scraperTest.js)
 
 const { isAdmin, parseAdminIds } = require("./alerts");
 const {
@@ -28,13 +29,17 @@ const {
   resolveKey,
   redactKeys,
 } = require("./scraperKeys");
-const { getSettingsStrict, createFirestoreStore } = require("./settingsStore");
+const { getSettingsStrict, createFirestoreStore, TEST_INTERVAL_MS } = require("./settingsStore");
+const { runKeyTests, renderTestResults, renderTestFailed, TEST_TIMEOUT_MS } = require("./scraperTest");
 
 const KEY_SLOTS = ["1", "2", "3"];
 const MSG_OUTDATED = "Menu outdated, send /settings";
 const MSG_READ_FAILED = "Couldn't read settings, try again";
 const MSG_SAVE_FAILED = "Couldn't save the setting, try again";
 const MSG_GROUP = "Open /settings in a private chat with me.";
+const MSG_TEST_START_FAILED = "Couldn't start the test, try again";
+const MSG_TEST_STARTED = "Testing...";
+const MSG_TEST_NO_KEYS = "No ScraperAPI key is configured. Set SCRAPER_API_KEY in Vercel.";
 
 // ---------------------------------------------------------------------------------------
 // Command + callback data
@@ -51,6 +56,7 @@ function parseCallback(data) {
   if (data === "st:m") return { action: "main" };
   if (data === "st:ks") return { action: "keys" };
   if (data === "st:x") return { action: "close" };
+  if (data === "st:test") return { action: "test" };
   let m = /^st:k:(auto|1|2|3)$/.exec(data);
   if (m) return { action: "key", value: m[1] };
   m = /^st:f:([01])$/.exec(data);
@@ -168,6 +174,7 @@ function renderMain(settings, env = process.env, now = Date.now()) {
         [{ text: `🔁 Auto-failover: ${on ? "ON" : "OFF"} (only when a key is pinned)`, callback_data: on ? "st:f:0" : "st:f:1" }],
         [{ text: `🔔 Admin alerts: ${alertsOn ? "ON" : "OFF"}`, callback_data: alertsOn ? "st:a:0" : "st:a:1" }],
         [{ text: `⏸️ Pause bot: ${paused ? "ON" : "OFF"}`, callback_data: paused ? "st:p:0" : "st:p:1" }],
+        [{ text: "🧪 Test scraper", callback_data: "st:test" }],
         [{ text: "❌ Close", callback_data: "st:x" }],
       ],
     },
@@ -217,6 +224,10 @@ function resolveDeps(d = {}) {
     readSettings: d.readSettings || (() => getSettingsStrict()),
     store: d.store || createFirestoreStore(),
     tg: d.tg || lazyTelegram(),
+    // The scraper test (Step 8): the runner, the timeout per key and the background hook.
+    runTest: d.runTest || ((keys, o) => runKeyTests(keys, o)),
+    testTimeoutMs: typeof d.testTimeoutMs === "number" ? d.testTimeoutMs : TEST_TIMEOUT_MS,
+    waitUntil: d.waitUntil || ((p) => require("@vercel/functions").waitUntil(p)),
   };
 }
 
@@ -331,6 +342,56 @@ async function handleSettingsCallback(cq, deps) {
       return;
     }
 
+    // The scraper test: no settings read (it never looks at pause or tiers), one transaction for
+    // the cooldown, then the work in the background. Report only: see scraperTest.js.
+    if (act.action === "test") {
+      const keys = loadKeys(d.env);
+      if (!keys.length) {
+        // Nothing to test: say so and do NOT use up the cooldown.
+        await answer(MSG_TEST_NO_KEYS, true);
+        return;
+      }
+      const t = d.now();
+      let claim;
+      try {
+        claim = await d.store.claimTest(t, TEST_INTERVAL_MS);
+      } catch (e) {
+        // Cannot prove the cooldown: run nothing (fail closed), so a broken database never lets the button spam ScraperAPI.
+        console.warn(`[settings] Test cooldown check failed: ${safeMsg(e, d.env)}`);
+        await answer(MSG_TEST_START_FAILED, true);
+        return;
+      }
+      if (!claim || claim.claimed !== true) {
+        const ago = Math.max(0, t - (claim && typeof claim.lastAt === "number" ? claim.lastAt : t));
+        const x = Math.floor(ago / 1000);
+        const y = Math.max(1, Math.ceil((TEST_INTERVAL_MS - ago) / 1000));
+        await answer(`Test ran ${x} s ago. Try again in ${y} s.`, true);
+        return;
+      }
+      await answer(MSG_TEST_STARTED);
+      // Like mc_confirm: Vercel keeps the function alive until this promise settles. It never rejects.
+      const job = (async () => {
+        let view;
+        try {
+          view = renderTestResults(await d.runTest(keys, { timeoutMs: d.testTimeoutMs }));
+        } catch (e) {
+          console.warn(`[settings] Scraper test failed: ${safeMsg(e, d.env)}`);
+          view = renderTestFailed();
+        }
+        try {
+          await show(chatId, msgId, view);
+        } catch (e) {
+          console.warn(`[settings] Could not show the test result: ${safeMsg(e, d.env)}`);
+        }
+      })();
+      try {
+        d.waitUntil(job);
+      } catch (e) {
+        await job; // no background hook available: finish the work inside this call instead
+      }
+      return;
+    }
+
     // A key that is not configured can never be selected: refuse before reading or writing.
     if (act.action === "key" && act.value !== "auto") {
       if (!loadKeys(d.env).some((k) => String(k.id) === act.value)) {
@@ -398,6 +459,9 @@ module.exports = {
   MSG_READ_FAILED,
   MSG_SAVE_FAILED,
   MSG_GROUP,
+  MSG_TEST_START_FAILED,
+  MSG_TEST_STARTED,
+  MSG_TEST_NO_KEYS,
   isSettingsCommand,
   parseCallback,
   slotStatus,

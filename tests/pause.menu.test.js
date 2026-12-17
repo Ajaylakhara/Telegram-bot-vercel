@@ -195,10 +195,11 @@ test("Pause row: '⏸️ Pause bot: ON/OFF', absolute targets (OFF shows st:p:1,
   assert.ok(on.text.includes("Tap the pause button to turn it OFF."));
 });
 
-test("main menu row order is key, failover, alerts, pause, close; every button text is at most 64 characters", () => {
+// CHANGED IN STEP 8: the Test scraper row (st:test) sits between pause and close.
+test("main menu row order is key, failover, alerts, pause, test, close; every button text is at most 64 characters", () => {
   for (const s of [settingsWith(), settingsWith({ paused: true, pausedAt: PAUSED_AT, alertsOn: false, failover: false, keyMode: "2", ...mark("2", HOUR) })]) {
     const v = menu.renderMain(s, ENV, NOW);
-    assert.deepEqual(datas(v).map((d) => d.split(":").slice(0, 2).join(":")), ["st:ks", "st:f", "st:a", "st:p", "st:x"]);
+    assert.deepEqual(datas(v).map((d) => d.split(":").slice(0, 2).join(":")), ["st:ks", "st:f", "st:a", "st:p", "st:test", "st:x"]);
     for (const b of v.reply_markup.inline_keyboard.flat()) {
       assert.ok(b.text.length <= 64, `${b.text.length}: ${b.text}`);
       assert.ok(Buffer.byteLength(b.callback_data, "utf8") <= 64);
@@ -215,6 +216,7 @@ test("menu cleanup 1: the alerts button is short ('🔔 Admin alerts: ON/OFF'); 
   }
 });
 
+// CHANGED IN STEP 8: the TEXT is unchanged; only the keyboard gains the "🧪 Test scraper" row.
 test("GOLDEN: the not-paused main menu text is exactly Step 6 plus the pause lines", () => {
   const v = menu.renderMain(settingsWith(), ENV, NOW);
   assert.equal(
@@ -235,7 +237,7 @@ test("GOLDEN: the not-paused main menu text is exactly Step 6 plus the pause lin
       "Tap the pause button to turn it ON.",
     ].join("\n")
   );
-  assert.deepEqual(labels(v), ["🔑 Scraper key: Auto (now Key 1)", "🔁 Auto-failover: ON (only when a key is pinned)", "🔔 Admin alerts: ON", "⏸️ Pause bot: OFF", "❌ Close"]);
+  assert.deepEqual(labels(v), ["🔑 Scraper key: Auto (now Key 1)", "🔁 Auto-failover: ON (only when a key is pinned)", "🔔 Admin alerts: ON", "⏸️ Pause bot: OFF", "🧪 Test scraper", "❌ Close"]);
 });
 
 // ---------------------------------------------------------------------------------------

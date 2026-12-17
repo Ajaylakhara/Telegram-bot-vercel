@@ -55,6 +55,8 @@ const db = {
     };
   },
   batch() { return { delete() {}, commit: async () => {} }; },
+  // CHANGED IN STEP 8: the test cooldown (claimTest) is a transaction on botSettings/global.
+  runTransaction: (fn) => app.w.db.runTransaction(fn),
 };
 
 // ---- fake Telegram ----
@@ -78,7 +80,9 @@ stubModule("routing/lib/scraper.js", { scrapeProduct: async () => ({}), sleep: a
 stubModule("routing/lib/inventory.js", { isInventoryMessage: () => false, handleInventoryMessage: async () => {} });
 stubModule("routing/lib/mailchimpFlow.js", { mailchimpErrorMessage: () => "", createMailchimpDraftFlow: async () => {} });
 stubModule("routing/lib/website.js", { sitePreviewFlow: async () => {}, websitePreviewFlow: async () => {}, siteConfigured: () => false, handleSiteCallback: async () => {} });
-stubPackage("@vercel/functions", { waitUntil: (p) => p });
+// CHANGED IN STEP 8: waitUntil now records its promises so a test can wait for the background work.
+const background = [];
+stubPackage("@vercel/functions", { waitUntil: (p) => { background.push(Promise.resolve(p).catch(() => {})); return p; } });
 
 const handler = require("../api/webhook.js");
 
@@ -124,7 +128,7 @@ test("/settings: an admin with NO saved mode gets the menu (not 'Please use /sta
   assert.ok(app.touched.includes("botSettings"));
   assert.equal(app.w.stats.reads, 1);
   assert.equal(app.w.stats.writes, 0);
-  assert.ok(sent()[0].extra.reply_markup.inline_keyboard.length === 5, "key, failover, alerts, pause, close (alerts row: Step 6; pause row: Step 7)");
+  assert.ok(sent()[0].extra.reply_markup.inline_keyboard.length === 6, "key, failover, alerts, pause, test, close (alerts row: Step 6; pause row: Step 7; test row: Step 8, CHANGED IN STEP 8)");
   assert.ok(!("parse_mode" in sent()[0].extra));
 });
 
@@ -392,4 +396,40 @@ test("st:p:1 through the webhook: answered once (toast), paused + pausedAt writt
   assert.equal(app.w.doc().paused, false);
   assert.equal(app.w.doc().pausedAt, null);
   assert.ok(!edits()[0].text.includes("BOT IS PAUSED"));
+});
+
+// ---- STEP 8: the Test scraper button through the real webhook and callbacks ----
+
+test("st:test through the webhook: answered once ('Testing...'), the work runs in waitUntil, the menu message is edited with the results, userModes untouched; 2nd press refused; non-admin refused", async () => {
+  resetApp();
+  sf.reset(() => sf.makeResponse(200, "ok"));
+  background.length = 0;
+  await post(press("st:test"));
+  assert.equal(answers().length, 1);
+  assert.deepEqual(answers()[0].args.slice(1), ["Testing...", false]);
+  assert.equal(background.length, 1, "the work was handed to waitUntil, like mc_confirm");
+  await Promise.all(background);
+  assert.equal(sf.calls.length, 2, "one request per configured key (this suite has two keys)");
+  assert.equal(edits().length, 1);
+  assert.equal(edits()[0].chatId, 111);
+  assert.equal(edits()[0].msgId, 50);
+  assert.ok(edits()[0].text.startsWith("🧪 Scraper test"));
+  assert.ok(!("parse_mode" in edits()[0].extra));
+  assert.equal(userModesUsed(), false);
+  assert.equal(app.w.stats.reads, 0, "no settings read");
+  assert.equal(app.w.stats.transactions, 1);
+  assert.equal(typeof app.w.doc().lastTestAt, "number");
+
+  // the very next press is inside the cooldown
+  sf.calls.length = 0;
+  background.length = 0;
+  await post(press("st:test"));
+  assert.match(answers()[0].args[1], /^Test ran \d+ s ago\. Try again in \d+ s\.$/);
+  assert.equal(answers()[0].args[2], true);
+  assert.equal(sf.calls.length, 0);
+  assert.equal(background.length, 0);
+
+  await post(press("st:test", { from: 333 }));
+  assert.deepEqual(answers()[0].args.slice(1), ["Admins only.", true]);
+  assert.equal(sf.calls.length, 0);
 });

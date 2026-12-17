@@ -23,6 +23,9 @@ const STRICT_TIMEOUT_MS = 3000;
 const ALERT_INTERVAL_MS = 60 * 60 * 1000;
 const ALERT_FIELDS = ["lastAlertAt", "lastCriticalAlertAt"];
 
+// One "Test scraper" run per minute for the whole bot (enforced by a transaction, see claimTest).
+const TEST_INTERVAL_MS = 60 * 1000;
+
 const KEY_IDS = ["1", "2", "3"];
 const KEY_MODES = ["auto", ...KEY_IDS];
 const TIER_NAMES = ["structured", "upcitemdb", "scraperPage", "direct"];
@@ -191,6 +194,8 @@ async function getSettingsStrict(opts = {}) {
  *   markFailure(id, code, now)      key `id` got HTTP `code` ("403" exhausted / "401" invalid)
  *   clearMark(id, now)              a marked key worked again: clear the mark, set lastOkAt
  *   claimAlert(field, now, every)   true when this caller won the right to send the alert
+ *   claimTest(now, every)           { claimed, lastAt }: the right to run the scraper test; the ONLY
+ *                                   writer of lastTestAt (a transaction, like claimAlert)
  *   saveSettings(patch, userId, now) the /settings menu: ONLY keyMode, failover, alertsOn and the
  *                                   pause pair, plus updatedBy and updatedAt. paused/pausedAt are
  *                                   accepted only together: {paused:true, pausedAt:<ms>} or
@@ -261,6 +266,25 @@ function createFirestoreStore(dbOrGetter = defaultDb) {
         return true;
       });
     },
+
+    /**
+     * The cooldown for the "Test scraper" button, global and race-safe: the read and the write
+     * of lastTestAt happen in ONE transaction, so of two admins pressing at once exactly one
+     * wins. Resolves { claimed: true, lastAt } or { claimed: false, lastAt } (lastAt = the
+     * previous run, for the "ran X s ago" message). A lastTestAt more than one window in the
+     * FUTURE (a bad clock or a hand edit) is ignored, so it can never lock the button.
+     */
+    async claimTest(now, everyMs = TEST_INTERVAL_MS) {
+      const { db, ref } = docRef();
+      return db.runTransaction(async (tx) => {
+        const snap = await tx.get(ref);
+        const last = snap && snap.exists ? toMillis((snap.data() || {}).lastTestAt) : null;
+        const elapsed = last === null ? null : now - last;
+        if (elapsed !== null && elapsed > -everyMs && elapsed < everyMs) return { claimed: false, lastAt: last };
+        tx.set(ref, { lastTestAt: now }, { merge: true });
+        return { claimed: true, lastAt: last };
+      });
+    },
   };
 }
 
@@ -271,6 +295,7 @@ module.exports = {
   STRICT_TIMEOUT_MS,
   ALERT_INTERVAL_MS,
   ALERT_FIELDS,
+  TEST_INTERVAL_MS,
   KEY_IDS,
   KEY_MODES,
   TIER_NAMES,

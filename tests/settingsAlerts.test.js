@@ -147,10 +147,11 @@ test("main menu: a settings object without alertsOn (old document) shows Admin a
 });
 
 // CHANGED IN STEP 7: the Pause bot row sits between alerts and close.
-test("main menu row order: key, failover, alerts, pause, close; every callback_data under 64 bytes and known", () => {
+// CHANGED IN STEP 8: the Test scraper row (st:test) sits between pause and close.
+test("main menu row order: key, failover, alerts, pause, test, close; every callback_data under 64 bytes and known", () => {
   for (const s of [settingsWith(), settingsWith({ alertsOn: false, failover: false, keyMode: "2", ...mark("2", HOUR) })]) {
     const v = menu.renderMain(s, ENV, NOW);
-    assert.deepEqual(datas(v).map((d) => d.split(":").slice(0, 2).join(":")), ["st:ks", "st:f", "st:a", "st:p", "st:x"]);
+    assert.deepEqual(datas(v).map((d) => d.split(":").slice(0, 2).join(":")), ["st:ks", "st:f", "st:a", "st:p", "st:test", "st:x"]);
     for (const d of datas(v)) {
       assert.ok(Buffer.byteLength(d, "utf8") <= 64);
       assert.notEqual(menu.parseCallback(d), null);
